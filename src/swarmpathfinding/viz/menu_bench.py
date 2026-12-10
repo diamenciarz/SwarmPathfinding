@@ -16,6 +16,7 @@ from swarmpathfinding.bench.runner import OUT_DIR, BenchmarkRunner, default_work
 from swarmpathfinding.core.capabilities import TRAIT_LABELS, TRAITS
 from swarmpathfinding.core.registry import list_planners
 from swarmpathfinding.generators.scenarios import GRID_MAPS, POLY_MAPS, START_LAYOUTS
+from swarmpathfinding.physics.chassis import CHASSIS
 from swarmpathfinding.viz.colors import (
     ACCENT,
     BUTTON,
@@ -168,6 +169,7 @@ class BenchmarkTab:
             Chips("fog", "Fog of war", [True, False], {True, False}, section="Scenarios", display={True: "fog", False: "full map"}),
             Chips("changes", "Changes", ["none", "slow_edit"], {"none"}, section="Scenarios", display={"slow_edit": "auto edit"}),
             Chips("vision", "Vision", ["circle", "cone"], {"circle"}, section="Scenarios"),
+            Chips("chassis", "Ship physics (polygons)", list(CHASSIS), {"kinematic"}, section="Scenarios"),
             Range("density", "Density", 0.02, 0.5, (0.05, 0.30), section="Scenarios"),
             Range("agents", "Agents", 1, 100, (1, 20), integer=True, section="Scenarios"),
             Range("vision_radius", "Vision radius", 2.0, 16.0, (4.0, 10.0), section="Scenarios"),
@@ -209,6 +211,7 @@ class BenchmarkTab:
             edit_at=tuple(v["edit_at"]),
             w=float(v["w"]),
             avoidance=v["avoidance"],
+            chassis=v["chassis"],
             time_limit=float(v["time_limit"]),
         )
 
@@ -219,6 +222,7 @@ class BenchmarkTab:
         v = self.form.values()
         self.form.get("grid_maps").visible = "grid" in v["worlds"]
         self.form.get("poly_maps").visible = "continuous" in v["worlds"]
+        self.form.get("chassis").visible = "continuous" in v["worlds"]
         self.form.get("edit_at").visible = "slow_edit" in v["changes"]
         self.form.get("w").visible = "weighted_a_star" in v["planners"]
 

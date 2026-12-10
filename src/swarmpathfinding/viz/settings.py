@@ -4,6 +4,7 @@ import argparse
 from dataclasses import dataclass, replace
 
 from swarmpathfinding.generators.packs import ScenarioSpec
+from swarmpathfinding.physics.chassis import CHASSIS
 from swarmpathfinding.generators.scenarios import GRID_MAPS, POLY_MAPS, START_LAYOUTS
 from swarmpathfinding.viz.panel import SidePanel
 
@@ -26,6 +27,7 @@ class LabSettings:
     edit_at: float = 3.0
     show_search: bool = False
     avoidance: str = "none"
+    chassis: str = "kinematic"
 
     @classmethod
     def from_spec(cls, spec: ScenarioSpec, planner: str = "weighted_a_star") -> LabSettings:
@@ -119,6 +121,7 @@ def parse_lab_args(argv: list[str] | None = None) -> LabSettings:
     parser.add_argument("--changes", choices=("none", "slow_edit"), default=None)
     parser.add_argument("--edit-at", dest="edit_at", type=float, default=None)
     parser.add_argument("--avoidance", choices=("none", "orca"), default=None, help="local collision avoidance")
+    parser.add_argument("--chassis", choices=CHASSIS, default=None, help="ship physics (polygon worlds)")
     parser.add_argument(
         "--show-search", dest="show_search", action=argparse.BooleanOptionalAction, default=None
     )
@@ -154,6 +157,7 @@ def parse_lab_args(argv: list[str] | None = None) -> LabSettings:
         "edit_at",
         "show_search",
         "avoidance",
+        "chassis",
     ):
         value = getattr(args, name)
         if value is not None and value != "":
@@ -185,6 +189,8 @@ def apply_settings(panel: SidePanel, settings: LabSettings) -> None:
         _set_cycle(panel, "changes", settings.changes)
     if any(w.key == "avoidance" for w in panel.widgets):
         _set_cycle(panel, "avoidance", settings.avoidance)
+    if any(w.key == "chassis" for w in panel.widgets):
+        _set_cycle(panel, "chassis", settings.chassis)
 
 
 def _set_cycle(panel: SidePanel, key: str, value: str) -> None:

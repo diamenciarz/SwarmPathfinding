@@ -27,6 +27,7 @@ from swarmpathfinding.core.capabilities import (
 )
 from swarmpathfinding.core.registry import _REGISTRY, ensure_builtin_planners, list_planners
 from swarmpathfinding.generators.scenarios import GRID_MAPS, POLY_MAPS, START_LAYOUTS
+from swarmpathfinding.physics.chassis import CHASSIS, CHASSIS_LABEL
 from swarmpathfinding.sim.simulation import CHANGES
 from swarmpathfinding.viz.colors import (
     ACCENT,
@@ -86,6 +87,7 @@ FORM_KEYS = (
     "changes",
     "edit_at",
     "avoidance",
+    "chassis",
 )
 
 ApplyFn = Callable[[dict], None]
@@ -199,6 +201,7 @@ class ScenarioTab:
             ),
             Slider("edit_at", "Edit at (s)", 0.5, 30.0, 3.0, section="Changes"),
             Cycle("avoidance", "Avoidance", ["none", "orca"], 0, section="Swarm", display=AVOID_LABEL),
+            Cycle("chassis", "Physics", list(CHASSIS), 0, section="Swarm", display=CHASSIS_LABEL),
         ]
         self.form.set_on_change(self._on_change)
         self.planner = "weighted_a_star"
@@ -240,6 +243,7 @@ class ScenarioTab:
             "fow": rng.random() < 0.6,
             "changes": rng.choice(list(CHANGES)),
             "edit_at": round(rng.uniform(1.0, 8.0), 1),
+            "chassis": rng.choice(list(CHASSIS)),
         }
         set_form_values(self.form, vals)
         self._sync()
@@ -253,6 +257,7 @@ class ScenarioTab:
         vals = self.form.values()
         self.form.get("density").visible = vals["map_kind"] in DENSITY_MAPS
         self.form.get("los").enabled = vals["world_kind"] == "grid"
+        self.form.get("chassis").enabled = vals["world_kind"] != "grid"
         self.form.get("vision_radius").enabled = vals["vision"] != "none"
         self.form.get("edit_at").visible = vals["changes"] == "slow_edit"
         if not compatibility(self.planner, self.traits()).runnable:

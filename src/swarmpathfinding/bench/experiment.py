@@ -60,6 +60,8 @@ class ExperimentSpec:
     w: float = 1.0
     # local avoidance variants: every planner runs once per value ("a_star+orca")
     avoidance: list[str] = field(default_factory=lambda: ["none"])
+    # ship physics, sampled per scenario (only polygon worlds use it)
+    chassis: list[str] = field(default_factory=lambda: ["kinematic"])
     time_limit: float = 60.0  # simulated seconds per trial
 
     def as_dict(self) -> dict[str, Any]:
@@ -111,6 +113,7 @@ class ExperimentSpec:
             changes=rng.choice(self.changes or ["none"]),
             edit_at=round(rng.uniform(*sorted(self.edit_at)), 2),
             w=self.w,
+            chassis=rng.choice(self.chassis or ["kinematic"]) if world == "continuous" else "kinematic",
         )
 
     def scenarios(self) -> list[SimConfig]:
