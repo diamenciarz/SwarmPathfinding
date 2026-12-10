@@ -195,7 +195,7 @@ class ScenarioTab:
             Check("fow", "Fog of war", True, section="Swarm"),
             Cycle("vision", "Vision", ["circle", "cone", "none"], 0, section="Swarm"),
             Slider("vision_radius", "Vision radius", 2.0, 16.0, 6.0, section="Swarm"),
-            Check("los", "Vision needs LOS", True, section="Swarm", hint="grid only"),
+            Check("los", "Vision blocked by walls / rocks", True, section="Swarm"),
             Cycle(
                 "changes",
                 "Changes",
@@ -272,7 +272,6 @@ class ScenarioTab:
     def _sync(self) -> None:
         vals = self.form.values()
         self.form.get("density").visible = vals["map_kind"] in DENSITY_MAPS
-        self.form.get("los").enabled = vals["world_kind"] == "grid"
         self.form.get("chassis").enabled = vals["world_kind"] != "grid"
         self.form.get("vision_radius").enabled = vals["vision"] != "none"
         self.form.get("edit_at").visible = vals["changes"] == "slow_edit"

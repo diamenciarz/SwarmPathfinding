@@ -70,14 +70,14 @@ def test_panel_change_rebuilds_and_planner_switch_keeps_map():
     assert not app.panel.get("w").visible
 
 
-def test_world_toggle_swaps_maps_and_greys_los():
+def test_world_toggle_swaps_maps_and_keeps_los():
     app = LiveApp(LabSettings())
     app.draw()
     world = app.panel.get("world_kind")
     _click(app, (world.rect.right - 5, world.rect.centery))
     assert isinstance(app.scenario.world, ContinuousWorld)
     assert app.panel.get("map_kind").value == "polygons"
-    assert not app.panel.get("los").enabled
+    assert app.panel.get("los").enabled  # rocks block vision too (polygon LOS)
 
 
 def test_goal_mode_moves_every_agents_goal():

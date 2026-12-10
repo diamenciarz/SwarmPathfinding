@@ -17,6 +17,12 @@ if TYPE_CHECKING:
 SURPRISE = 0.3
 DRIFT_BUMP = 1.5
 
+# A drifting rock out of sight is coasted along its last velocity, but the
+# longer ago it was seen, the less that guess is worth: planners grow it by
+# GHOST_GROWTH units per second of age, up to GHOST_MAX_GROWTH.
+GHOST_GROWTH = 0.15
+GHOST_MAX_GROWTH = 4.0
+
 UNKNOWN = np.int8(-1)
 FREE = np.int8(0)
 BLOCKED = np.int8(1)
@@ -29,6 +35,12 @@ class ObstacleRecord:
     position: Vec2
     velocity: Vec2
     last_seen_time: float
+
+    def uncertainty(self, now: float) -> float:
+        """How far the real rock may be from its coasted ghost (0 for still rocks)."""
+        if self.velocity.length_sq() == 0.0:
+            return 0.0
+        return min(GHOST_MAX_GROWTH, GHOST_GROWTH * max(0.0, now - self.last_seen_time))
 
     def ghost_position(self, now: float, freeze: bool = False) -> Vec2:
         if freeze:
@@ -185,6 +197,20 @@ class BeliefMap:
                 )
             )
         return ghosts
+
+
+def planning_polygon(record: ObstacleRecord, now: float, coast: bool = True):
+    """The shapely polygon a planner should avoid for `record` at time `now`:
+    coasted along its velocity and grown by its age uncertainty."""
+    from shapely.geometry import Polygon
+
+    pos = record.ghost_position(now, freeze=not coast)
+    delta = pos - record.position
+    poly = Polygon([(v.x + delta.x, v.y + delta.y) for v in record.vertices])
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    grow = record.uncertainty(now)
+    return poly.buffer(grow, quad_segs=3) if grow > 1e-3 else poly
 
 
 def _same_shape(a: ObstacleRecord, b: ObstacleRecord, tol: float = 1e-6) -> bool:

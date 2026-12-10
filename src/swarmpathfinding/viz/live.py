@@ -265,7 +265,7 @@ class LiveApp:
             Cycle("vision", "Vision", ["circle", "cone", "none"], 0, section="Swarm"),
             Slider("vision_radius", "Vision radius", 2.0, 16.0, 6.0, section="Swarm"),
             Check("fow", "Fog of war", True, section="Swarm"),
-            Check("los", "Vision needs LOS", True, section="Swarm", hint="grid only"),
+            Check("los", "Vision blocked by walls / rocks", True, section="Swarm"),
             Cycle("avoidance", "Avoidance", ["none", "orca"], 0, section="Swarm", display=AVOID_LABEL),
             Check("show_orca", "Show ORCA (focus agent)", True, section="Swarm"),
             Cycle("chassis", "Physics", list(CHASSIS), 0, section="Swarm", display=CHASSIS_LABEL),
@@ -333,7 +333,6 @@ class LiveApp:
         planner_cls_uses_w = bool(getattr(_planner_class(vals["planner"]), "uses_weight", False))
         self.panel.get("w").visible = planner_cls_uses_w
         grid = vals["world_kind"] == "grid"
-        self.panel.get("los").enabled = grid
         pane_classes = [_planner_class(p) for p in self._pane_planners(vals["planner"])]
         has_trace = any(bool(getattr(c, "records_trace", False)) for c in pane_classes)
         has_overlay = any(getattr(c, "draw_overlay", None) is not None for c in pane_classes)
@@ -660,7 +659,7 @@ class LiveApp:
             draw_fog_raster(surface, camera, sc.belief, sim.visible)
             draw_remembered(surface, camera, remembered)
             draw_visible_truth(surface, camera, world, sim.union)
-            draw_ghosts(surface, camera, [g for g in sc.belief.ghost_obstacles(sim.now) if g.id in ghost_ids])
+            draw_ghosts(surface, camera, [g for g in sc.belief.ghost_obstacles(sim.now) if g.id in ghost_ids], now=sim.now)
         else:
             draw_polygons(surface, camera, world)
         focus = sim.results.get(sim.focus_id())

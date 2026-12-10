@@ -32,6 +32,7 @@ from swarmpathfinding.viz.colors import (
     VISION_EDGE,
     WALL,
     GROUP_COLORS,
+    GHOST_HALO,
 )
 from swarmpathfinding.worlds.continuous import ContinuousWorld
 from swarmpathfinding.worlds.grid import GridWorld
@@ -176,12 +177,22 @@ def draw_fog_raster(
     blit_cells(surface, camera, rgba, cell_size)
 
 
-def draw_ghosts(surface: pygame.Surface, camera: Camera, ghosts: Iterable[ObstacleRecord]) -> None:
-    """Last-seen obstacles, moved along their last-seen velocity."""
+def draw_ghosts(
+    surface: pygame.Surface, camera: Camera, ghosts: Iterable[ObstacleRecord], now: float | None = None
+) -> None:
+    """Last-seen obstacles, moved along their last-seen velocity. With `now`,
+    also the halo planners keep clear of: the ghost grown by its age."""
     overlay = pygame.Surface(surface.get_size(), pygame.SRCALPHA)
     for ghost in ghosts:
         if len(ghost.vertices) < 3:
             continue
+        grow = ghost.uncertainty(now) if now is not None else 0.0
+        if grow > 0.05:
+            from shapely.geometry import Polygon
+
+            halo = Polygon([(v.x, v.y) for v in ghost.vertices]).buffer(grow, quad_segs=3)
+            if halo.geom_type == "Polygon":
+                pygame.draw.polygon(overlay, GHOST_HALO, [camera.local(Vec2(x, y)) for x, y in halo.exterior.coords], 1)
         pts = [camera.local(v) for v in ghost.vertices]
         pygame.draw.polygon(overlay, GHOST, pts)
         pygame.draw.polygon(overlay, GHOST_EDGE, pts, 1)
