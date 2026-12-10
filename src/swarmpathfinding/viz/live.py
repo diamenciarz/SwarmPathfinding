@@ -31,6 +31,8 @@ from swarmpathfinding.viz.draw import (
 from swarmpathfinding.viz.colors import PANE_EDGE
 from swarmpathfinding.viz.menu import AVOID_LABEL, MenuOverlay, planner_label, set_form_values
 from swarmpathfinding.viz.orca_view import draw_orca
+from swarmpathfinding.viz.chassis_view import draw_chassis
+from swarmpathfinding.physics.chassis import CHASSIS, CHASSIS_LABEL
 from swarmpathfinding.viz.search_view import HEATMAPS, SearchBar, SearchPlayer, draw_inspector, draw_search_state
 from swarmpathfinding.viz.panel import Check, Cycle, SidePanel, Slider
 from swarmpathfinding.viz.settings import LabSettings, apply_settings, parse_lab_args
@@ -57,7 +59,7 @@ HELP = [
 ]
 # Panel keys that only change how the search is drawn.
 VIEW_KEYS = {"heatmap", "show_open", "show_closed", "arrows", "inspector"}
-DRAW_ONLY_KEYS = {"show_orca"}
+DRAW_ONLY_KEYS = {"show_orca", "show_chassis", "chassis_all"}
 STRIP_H = 26  # compare-mode metrics strip
 # Panel keys that make up a SimConfig.
 SIM_KEYS = tuple(SimConfig.__dataclass_fields__)
@@ -261,6 +263,9 @@ class LiveApp:
             Check("los", "Vision needs LOS", True, section="Swarm", hint="grid only"),
             Cycle("avoidance", "Avoidance", ["none", "orca"], 0, section="Swarm", display=AVOID_LABEL),
             Check("show_orca", "Show ORCA (focus agent)", True, section="Swarm"),
+            Cycle("chassis", "Physics", list(CHASSIS), 0, section="Swarm", display=CHASSIS_LABEL),
+            Check("show_chassis", "Show ship physics (focus)", True, section="Swarm"),
+            Check("chassis_all", "... arrows on every ship", False, section="Swarm"),
             Cycle("planner", "Planner", planners, planners.index(default_planner), section="Planner"),
             Slider("w", "Weight w", 1.0, 3.0, 1.0, section="Planner"),
             Check("show_search", "Show search", False, section="Planner"),
@@ -332,6 +337,10 @@ class LiveApp:
         self.panel.get("avoidance").enabled = not forced
         self.panel.get("show_orca").visible = forced or vals["avoidance"] == "orca"
         self.panel.get("density").visible = vals["map_kind"] in DENSITY_MAPS
+        self.panel.get("chassis").enabled = not grid
+        physical = not grid and vals["chassis"] != "kinematic"
+        self.panel.get("show_chassis").visible = physical
+        self.panel.get("chassis_all").visible = physical and bool(vals["show_chassis"])
 
     def _pane_planners(self, first: str) -> list[str]:
         others = [s.config.planner for s in getattr(self, "compare_sims", [])]
@@ -660,6 +669,8 @@ class LiveApp:
         draw_agents(surface, camera, sc.agents, focus=fid)
         if vals.get("show_orca"):
             draw_orca(surface, camera, sim)  # no-op unless avoidance is running
+        if vals.get("show_chassis"):
+            draw_chassis(surface, camera, sim, every_ship=bool(vals.get("chassis_all")))  # no-op for kinematic
 
     def _pane_label(self, surface: pygame.Surface, sim: Simulation) -> None:
         img = self.font.render(planner_label(sim.config.planner), True, PANEL_FG)

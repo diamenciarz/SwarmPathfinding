@@ -23,6 +23,7 @@ from swarmpathfinding.core.plan_grid import plan_grid
 from swarmpathfinding.core.registry import create_planner, ensure_builtin_planners
 from swarmpathfinding.core.results import Budget, PathResult
 from swarmpathfinding.generators.scenarios import Scenario, apply_pending_edit, make_scenario
+from swarmpathfinding.physics.chassis import Chassis, ChassisDebug, make_chassis
 from swarmpathfinding.physics.bodies import (
     add_obstacle_body,
     attach_pymunk,
@@ -38,6 +39,7 @@ AGENT_SPEED = 6.0  # world units per second
 WAYPOINT_EPS = 0.2
 ARRIVE_EPS = 0.5
 PLAN_BUDGET_MS = 8.0  # replanning time per step; the rest waits for the next step
+STUCK_S = 1.0  # a ship pinned this long replans from where it is
 RETRY_S = 0.5  # how often an agent without a path tries again
 CHANGES = ("none", "slow_edit")
 
@@ -65,6 +67,10 @@ class SimConfig:
     # Local collision avoidance between agents, on top of the planner's route:
     # "none" (agents pass through each other on grids, push on polygons) or "orca".
     avoidance: str = "none"
+    # How ships turn a wanted velocity into motion (polygon worlds only):
+    # "kinematic" sets the velocity, "omni" thrusts with limited acceleration,
+    # "car" steers and accelerates along its heading. See physics/chassis.py.
+    chassis: str = "kinematic"
 
     def with_(self, **kwargs: Any) -> SimConfig:
         return replace(self, **kwargs)
@@ -114,6 +120,10 @@ class Simulation:
         self.plan_ms = 0.0
         self.record_focus_trace = False
         self.orca_debug = None  # OrcaDebug for the focus agent, when avoidance runs
+        self.chassis: Chassis = make_chassis("kinematic")
+        self.chassis_state: dict[int, dict] = {}
+        self.chassis_debug: dict[int, ChassisDebug] = {}
+        self.stuck_s: dict[int, float] = {}
         self.stats = SimStats()
         self.rebuild()
 
@@ -141,6 +151,15 @@ class Simulation:
         if isinstance(self.scenario.world, ContinuousWorld):
             self.space, self.movers = make_space_for_world(self.scenario.world, self.obstacle_bodies)
             attach_pymunk(self.scenario.agents, self.space)
+            for agent in self.scenario.agents:
+                agent.body.angle = agent.heading
+                if c.chassis != "kinematic":
+                    agent.shape.friction = 0.0  # hulls slide along rocks instead of sticking
+        kind = c.chassis if isinstance(self.scenario.world, ContinuousWorld) else "kinematic"
+        self.chassis = make_chassis(kind)
+        self.chassis_state = {a.id: {} for a in self.scenario.agents}
+        self.chassis_debug = {}
+        self.stuck_s = {}
         self.vision_cache.clear()
         self.visible = None
         self.union = None
@@ -381,8 +400,14 @@ class Simulation:
                 sync_mover_bodies(world, self.movers)
             if self.space is not None:
                 self.space.step(dt)
+                holonomic = self.chassis.holonomic
                 for agent in sc.agents:
+                    previous = agent.heading
                     agent.sync_from_body()
+                    if not holonomic:
+                        agent.heading = float(agent.body.angle)
+                        continue
+                    agent.heading = previous if self.chassis.name == "omni" else agent.heading
                     wps = self.waypoints.get(agent.id)
                     if wps:
                         agent.look_at(wps[0])
@@ -425,12 +450,24 @@ class Simulation:
         has_target = [False] * len(agents)
         avoid = self.avoidance == "orca" and len(agents) > 1
         parked = [a for a in agents if self.arrived(a)] if avoid else []
+        chassis = self.chassis
+        physical = chassis.name != "kinematic"
+        # Ships with inertia cannot hit a point exactly: they count a waypoint as
+        # reached a little further out (a car about one turning circle).
+        pass_eps = WAYPOINT_EPS
+        end_eps = WAYPOINT_EPS * 0.5
+        if physical:
+            end_eps = chassis.arrive_radius()
+            pass_eps = max(end_eps, 0.9 if not chassis.holonomic else end_eps)
         for k, agent in enumerate(agents):
             wps = self.waypoints.get(agent.id) or []
-            while len(wps) > 1 and agent.pos.dist(wps[0]) < WAYPOINT_EPS:
+            while len(wps) > 1 and agent.pos.dist(wps[0]) < pass_eps:
                 wps.pop(0)
-            if wps and agent.pos.dist(wps[0]) < WAYPOINT_EPS * 0.5:
+            if wps and agent.pos.dist(wps[0]) < end_eps:
                 wps.pop(0)
+            if physical and not avoid:
+                while len(wps) > 1 and self._passed(agent.pos, wps[0], wps[1]):
+                    wps.pop(0)
             if avoid and wps:
                 # Pushed off the path by a neighbour: skip waypoints already passed
                 # instead of walking back to them (that jams a crowd).
@@ -441,15 +478,28 @@ class Simulation:
                 # (the usual RTS "bump an arrived unit" rule).
                 # Arrival also counts once the body covers the goal point, so the
                 # first agent there is not boxed out by neighbours 0.1 short of it.
-                if len(wps) == 1 and (agent.pos.dist(wps[0]) < agent.radius or self._touches_parked(agent, parked)):
+                if len(wps) == 1 and (agent.pos.dist(wps[0]) < max(agent.radius, end_eps) or self._touches_parked(agent, parked)):
                     wps.pop(0)
             if not wps:
+                res = self.results.get(agent.id)
+                if physical and res is not None and not res.success:
+                    # No route (e.g. squeezed against a rock): when in doubt, drift
+                    # towards the goal until the next retry finds one.
+                    goal = self.goal_for(agent)
+                    v = (goal - agent.pos).normalized() * (0.5 * chassis.params.max_speed)
+                    pref[k] = (v.x, v.y)
+                    has_target[k] = True
                 continue
             target = wps[0]
             delta = target - agent.pos
             dist = delta.length()
-            agent.look_at(target)
-            v = delta.normalized() * min(AGENT_SPEED, dist / max(dt, 1e-6))
+            if chassis.holonomic:
+                agent.look_at(target)
+            if physical:
+                speed = chassis.approach_speed(dist, self._corner_speed(agent.pos, wps))
+            else:
+                speed = min(AGENT_SPEED, dist / max(dt, 1e-6))
+            v = delta.normalized() * speed
             pref[k] = (v.x, v.y)
             has_target[k] = True
         vel = pref
@@ -461,10 +511,17 @@ class Simulation:
             cur = np.array([(a.vel.x, a.vel.y) for a in agents])
             active = np.array([not self.arrived(a) for a in agents])
             vel, self.orca_debug = orca_step(pos, cur, pref, active, agents[0].radius, AGENT_SPEED, dt, debug_agent=0)
+        if physical:
+            self.chassis_debug = {}
         for k, agent in enumerate(agents):
             vx, vy = float(vel[k, 0]), float(vel[k, 1])
             if agent.body is not None:
-                agent.body.velocity = (vx, vy)
+                if physical:
+                    state = self.chassis_state.setdefault(agent.id, {})
+                    self.chassis_debug[agent.id] = chassis.control(agent.body, agent.heading, state, (vx, vy), dt)
+                    self._watch_stuck(agent, has_target[k], vx, vy, dt)
+                else:
+                    agent.body.velocity = (vx, vy)
                 continue
             assert isinstance(world, GridWorld)
             if not has_target[k] and vx == 0.0 and vy == 0.0:
@@ -478,6 +535,29 @@ class Simulation:
                 self.dirty.append(agent.id)
             agent.pos = moved
             agent.vel = (moved - before) * (1.0 / max(dt, 1e-6))
+
+    def _watch_stuck(self, agent, has_target: bool, vx: float, vy: float, dt: float) -> None:
+        """A ship that wants to move but has barely moved for STUCK_S seconds
+        (pressed against a rock it was pushed onto) replans from where it is."""
+        if has_target and vx * vx + vy * vy > 1.0 and agent.vel.length_sq() < 0.09:
+            t = self.stuck_s.get(agent.id, 0.0) + dt
+            if t >= STUCK_S:
+                if agent.id not in self.dirty:
+                    self.dirty.append(agent.id)
+                self.chassis.unstick(self.chassis_state.setdefault(agent.id, {}))
+                t = 0.0
+            self.stuck_s[agent.id] = t
+        else:
+            self.stuck_s[agent.id] = 0.0
+
+    def _corner_speed(self, pos: Vec2, wps: list[Vec2]) -> float:
+        """Speed a ship may still have at waypoint wps[0]: full speed for a
+        straight continuation, slower the sharper the turn, zero at the end."""
+        if len(wps) < 2:
+            return 0.0
+        a = (wps[0] - pos).normalized()
+        b = (wps[1] - wps[0]).normalized()
+        return self.chassis.corner_speed(a.dot(b))  # cos of the turn: 1 straight on, -1 U-turn
 
     @staticmethod
     def _passed(pos: Vec2, w0: Vec2, w1: Vec2) -> bool:
