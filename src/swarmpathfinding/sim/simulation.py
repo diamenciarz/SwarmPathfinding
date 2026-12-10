@@ -428,7 +428,7 @@ class Simulation:
             self.plan_gen[aid] = sc.belief.generation
             self.routes.pop(aid, None)
             if result.success and result.extra.get("portals"):
-                route = PortalRoute(result.extra["portals"], result.extra.get("t_plan", self.now), goal, self.slots.get(aid, 0.5))
+                route = PortalRoute(result.extra["portals"], result.extra.get("t_plan", self.now), goal, self.slots.get(aid, 0.5), agent.pos)
                 route.truncated = bool(result.extra.get("truncated"))
                 self.routes[aid] = route
                 self.waypoints[aid] = route.points(self.now)

@@ -13,7 +13,7 @@ from swarmpathfinding.core.geom import Vec2
 from swarmpathfinding.core.registry import create_planner, ensure_builtin_planners
 from swarmpathfinding.core.results import Budget
 from swarmpathfinding.planners.gap_graph import GapGraph, GapGraphPlanner, gap_graph
-from swarmpathfinding.sim.portal import PortalRoute, slot_fraction
+from swarmpathfinding.sim.portal import PortalRoute, funnel_fractions, slot_fraction
 from swarmpathfinding.sim.simulation import SimConfig, Simulation
 
 
@@ -44,7 +44,7 @@ def _wall_with_gap(gap_y=(9.0, 11.0)):
 def test_route_passes_through_the_only_gap():
     belief = _belief(_wall_with_gap())
     planner = GapGraphPlanner(horizon=100.0)
-    res = planner.plan(belief, [Vec2(5, 3)], Vec2(35, 17), Budget(now=0.0))
+    res = planner.plan(belief, [Vec2(5, 3)], Vec2(35, 3), Budget(now=0.0))
     assert res.success and not res.extra["truncated"]
     path = LineString([(p.x, p.y) for p in res.path])
     crossing = path.intersection(LineString([(20, 0), (20, 20)]))
@@ -83,8 +83,8 @@ def test_drifting_rocks_closing_gap_is_avoided():
 def test_next_gap_table_is_shared():
     belief = _belief(_wall_with_gap())
     planner = GapGraphPlanner(horizon=100.0)
-    planner.plan(belief, [Vec2(5, 3)], Vec2(35, 17), Budget(now=0.0))
-    second = planner.plan(belief, [Vec2(5, 17)], Vec2(35, 17), Budget(now=0.0))
+    planner.plan(belief, [Vec2(5, 2)], Vec2(35, 3), Budget(now=0.0))
+    second = planner.plan(belief, [Vec2(5, 4)], Vec2(35, 3), Budget(now=0.0))
     assert second.success and second.extra.get("table_hit")
     assert planner.table_hits == 1
 
@@ -124,3 +124,72 @@ def test_swarm_crosses_asteroid_field_with_gap_graph():
     sim = Simulation(cfg)
     assert sim.run(max_time=90.0)
     assert sim.planner.table_hits + sim.planner.table_misses > 0
+
+
+def test_clear_straight_line_needs_no_gaps():
+    belief = _belief(_wall_with_gap())
+    planner = GapGraphPlanner(horizon=100.0)
+    # this line threads the opening itself: fly straight
+    res = planner.plan(belief, [Vec2(5, 3)], Vec2(35, 17), Budget(now=0.0))
+    assert res.success and res.extra.get("direct") and not res.extra["portals"]
+    # blocked by the wall: search the gaps
+    res = planner.plan(belief, [Vec2(5, 3)], Vec2(35, 3), Budget(now=0.0))
+    assert res.success and not res.extra.get("direct") and res.extra["portals"]
+
+
+def test_rebuild_inherits_measured_gaps():
+    belief = _belief(_wall_with_gap())
+    first = gap_graph(belief, 0.35, 0.0)
+    GapGraphPlanner(horizon=100.0).plan(belief, [Vec2(5, 3)], Vec2(35, 3), Budget(now=0.0))
+    assert any(g.built for g in first.gaps)
+    second = gap_graph(belief, 0.35, 5.0)  # next scheduled rebuild, nothing moved
+    assert second is not first
+    assert second.inherited > 0
+    for g in second.gaps:
+        if g.built and g.p is not None:
+            old = first.gaps[first.index_of[second.key_of[second.gaps.index(g)]]]
+            assert np.allclose(sorted(map(tuple, (g.p, g.q))), sorted(map(tuple, (old.p, old.q))))
+
+
+def _wall_with_two_gaps():
+    """Three rocks across x = 20: a narrow opening (one lane) at y 7-8.8 and
+    a wide one (several lanes) at y 14-18."""
+    return [(box(19, lo, 21, hi), (0, 0)) for lo, hi in ((0.0, 7.0), (8.8, 14.0), (18.0, 20.0))]
+
+
+def _opening(res):
+    path = LineString([(p.x, p.y) for p in res.path])
+    y = path.intersection(LineString([(20, 0), (20, 20)])).centroid.y
+    return "narrow" if y < 11 else "wide"
+
+
+def test_crowded_narrow_gap_spreads_ships_to_a_wider_one():
+    belief = _belief(_wall_with_two_gaps())
+    planner = GapGraphPlanner(horizon=100.0)
+    picks = []
+    for k in range(20):
+        res = planner.plan(belief, [Vec2(5, 2.0 + 0.1 * k)], Vec2(35, 2.5), Budget(now=0.0, agent_id=k))
+        picks.append(_opening(res))
+    assert picks[0] == "narrow"  # alone, the narrow gap costs nothing extra
+    assert "wide" in picks  # once it is booked up, later ships go round
+
+
+def test_only_ships_ahead_count_as_traffic():
+    belief = _belief(_wall_with_two_gaps())
+    planner = GapGraphPlanner(horizon=100.0)
+    for k in range(6):  # a crowd due at the narrow gap long after this ship
+        planner.plan(belief, [Vec2(5, 2.0 + 0.2 * k)], Vec2(35, 2.5), Budget(now=0.0, agent_id=k))
+        for due in belief.derived["gap_traffic"].values():
+            if k in due:
+                due[k] += 30.0
+    res = planner.plan(belief, [Vec2(5, 2.0)], Vec2(35, 2.5), Budget(now=0.0, agent_id="early"))
+    assert _opening(res) == "narrow"
+
+
+def test_funnel_fractions_find_the_taut_crossings():
+    s, g = np.array([0.0, 0.0]), np.array([10.0, 0.0])
+    straight = [(np.array([5.0, -2.0]), np.array([5.0, 2.0]))]
+    assert funnel_fractions(s, straight, g, 0.0, 1.0) == [0.5]
+    # a portal entirely above the line: the taut path bends at its lower end
+    above = [(np.array([5.0, 1.0]), np.array([5.0, 3.0]))]
+    assert funnel_fractions(s, above, g, 0.0, 1.0)[0] == 0.0
