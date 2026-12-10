@@ -482,6 +482,9 @@ class ResultsTab:
         m = self.menu
         summ = A.summary(rows)
         cols = [("trials", "trials", None), ("wins", "wins", False), ("success", "success", False), ("makespan", "makespan s", True), ("path_len", "path", True), ("plan_ms", "plan ms", True), ("expansions", "expanded", True), ("overlap_s", "overlap s", True)]
+        if any(r.get("chassis") in ("omni", "car") for r in rows):
+            # ship runs: collisions and per-frame cost matter more than path and expansions
+            cols = [("trials", "trials", None), ("wins", "wins", False), ("success", "success", False), ("makespan", "makespan s", True), ("rock_hits_pm", "rock hit/min", True), ("ship_hits_pm", "ship hit/min", True), ("stuck_frac", "stuck", True), ("frame_plan_ms", "plan ms/fr", True), ("frame_avoid_ms", "avoid ms/fr", True)]
         y = _text(surface, "SUMMARY  (means over trials that ran; failures count as the time limit)", (rect.x, rect.y), m.small, ACCENT) + 4
         name_w = 180
         col_w = (rect.width - name_w) // len(cols)
@@ -503,7 +506,7 @@ class ResultsTab:
             _text(surface, _label(p), (rect.x + 16, y), m.small, PANEL_FG)
             for j, (key, _, low) in enumerate(cols):
                 v = s[key]
-                txt = f"{v:.0%}" if key == "success" else (f"{v:g}" if key in ("trials", "wins") else fmt(v))
+                txt = f"{v:.0%}" if key in ("success", "stuck_frac") else (f"{v:g}" if key in ("trials", "wins") else fmt(v))
                 color = ACCENT if key in best and not math.isnan(v) and abs(v - best[key]) < 1e-9 and len(summ) > 1 else PANEL_FG
                 img = m.small.render(txt, True, color)
                 surface.blit(img, (rect.x + name_w + j * col_w + col_w - img.get_width() - 4, y))

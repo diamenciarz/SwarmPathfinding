@@ -250,18 +250,14 @@ def _sim_finished(sim: Simulation) -> bool:
     return bool(sim.done and (sim.config.changes != "slow_edit" or sc is None or sc.pending_edit is None))
 
 
+# Every column a trial can report (trial_metrics' keys), so CSV headers never drop one.
 _EMPTY_METRICS = {
-    "success": 0,
-    "arrived_frac": 0,
-    "makespan": 0,
-    "mean_arrival": 0,
-    "path_len": 0,
-    "plan_ms": 0,
-    "expansions": 0,
-    "plans": 0,
-    "plan_failures": 0,
-    "plan_ms_after_edit": 0,
-    "sim_time": 0,
-    "wall_s": 0,
-    "error": "",
+    k: 0
+    for k in (
+        "success", "arrived_frac", "makespan", "mean_arrival", "path_len", "plan_ms", "expansions", "plans",
+        "plan_failures", "plan_ms_after_edit", "overlap_s", "rock_contact_s", "rock_hits_pm", "ship_hits_pm",
+        "stuck_frac", "frame_plan_ms", "frame_plan_p95", "frame_avoid_ms", "frame_avoid_p95", "replans_per_s",
+        "cache_hit", "orders", "sim_time", "wall_s",
+    )
 }
+_EMPTY_METRICS["error"] = ""

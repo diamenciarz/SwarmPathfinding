@@ -117,6 +117,13 @@ class SimStats:
     # ship-seconds spent touching a rock (polygon worlds), arrived ships excluded
     rock_contact_s: float = 0.0
     orders: int = 0  # goal changes from order churn
+    # collision *events*: a ship starts touching a rock / two ships start overlapping
+    rock_hits: int = 0
+    ship_hits: int = 0
+    active_ship_s: float = 0.0  # ship-seconds not yet arrived (the denominator for rates)
+    stuck_s: float = 0.0  # ship-seconds wanting to move but standing still
+    frame_plan_ms: list[float] = field(default_factory=list)  # planning time of every frame
+    frame_avoid_ms: list[float] = field(default_factory=list)  # avoidance time of every frame
 
 
 class Simulation:
@@ -148,6 +155,8 @@ class Simulation:
         self.avoid_frame = 0
         self.avoid_dbg = None
         self._rocks = None
+        self._touching_pairs: set = set()
+        self._touching_rocks: set = set()
         self.chassis: Chassis = make_chassis("kinematic")
         self.chassis_state: dict[int, dict] = {}
         self.chassis_debug: dict[int, ChassisDebug] = {}
@@ -203,6 +212,8 @@ class Simulation:
         self.avoid_frame = 0
         self.avoid_dbg = None
         self._rocks = None
+        self._touching_pairs: set = set()
+        self._touching_rocks: set = set()
         self.next_check = {}
         self.next_vision = 0.0
         self.routes = {}
@@ -479,6 +490,7 @@ class Simulation:
         (headless runs) instead of spreading the work over frames."""
         sc = self.scenario
         assert sc is not None
+        plan0, avoid0 = self.stats.plan_ms, self.avoid_ms
         self.now += dt
         world = sc.world
         before = {a.id: a.pos for a in sc.agents}
@@ -504,6 +516,7 @@ class Simulation:
             self.stats.travelled[agent.id] = self.stats.travelled.get(agent.id, 0.0) + agent.pos.dist(before[agent.id])
         self._count_overlaps(dt)
         self._count_rock_contacts(dt)
+        self.stats.active_ship_s += sum(1 for a in sc.agents if not self.arrived(a)) * dt
         if (
             self.config.changes == "slow_edit"
             and sc.pending_edit is not None
@@ -519,6 +532,8 @@ class Simulation:
         for agent in sc.agents:
             if agent.id not in self.stats.arrived_at and self.arrived(agent):
                 self.stats.arrived_at[agent.id] = self.now
+        self.stats.frame_plan_ms.append(self.stats.plan_ms - plan0)
+        self.stats.frame_avoid_ms.append(self.avoid_ms - avoid0)
 
     def churn_order(self) -> int:
         """Give one random group a new goal (a player re-clicking). Returns the group."""
@@ -731,6 +746,7 @@ class Simulation:
         "Wants" is the route's wish before avoidance: avoidance that holds a
         ship still in front of a rock is exactly the case to catch."""
         if has_target and vx * vx + vy * vy > 1.0 and agent.vel.length_sq() < 0.09:
+            self.stats.stuck_s += dt
             t = self.stuck_s.get(agent.id, 0.0) + dt
             if t >= STUCK_S:
                 if agent.id not in self.dirty:
@@ -775,8 +791,13 @@ class Simulation:
         pos = np.array([(a.pos.x, a.pos.y) for a in live])
         d2 = ((pos[:, None, :] - pos[None, :, :]) ** 2).sum(-1)
         lim = (2 * live[0].radius * 0.95) ** 2
-        pairs = int(np.count_nonzero(np.triu(d2 < lim, 1)))
+        touching = np.triu(d2 < lim, 1)
+        pairs = int(np.count_nonzero(touching))
         self.stats.overlap_s += pairs * dt
+        ids = [a.id for a in live]
+        now_pairs = {(ids[i], ids[j]) for i, j in zip(*np.nonzero(touching))}
+        self.stats.ship_hits += len(now_pairs - self._touching_pairs)
+        self._touching_pairs = now_pairs
 
     def _count_rock_contacts(self, dt: float) -> None:
         sc = self.scenario
@@ -789,7 +810,10 @@ class Simulation:
         rocks = shapely.multipolygons([o.polygon for o in world.obstacles])
         pts = shapely.points([(a.pos.x, a.pos.y) for a in live])
         d = shapely.distance(pts, rocks)
-        self.stats.rock_contact_s += int(np.count_nonzero(d < live[0].radius + 0.02)) * dt
+        touching = {a.id for a, di in zip(live, d) if di < a.radius + 0.02}
+        self.stats.rock_contact_s += len(touching) * dt
+        self.stats.rock_hits += len(touching - self._touching_rocks)
+        self._touching_rocks = touching
 
     def _grid_move(self, world: GridWorld, pos: Vec2, step: Vec2) -> Vec2:
         """Move on the true grid; a wall stops the agent (and is felt, i.e. remembered)."""

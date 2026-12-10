@@ -157,3 +157,49 @@ def test_live_lab_draws_avoidance_views():
         assert app.panel.get("show_orca").visible
         assert app.sim.orca_debug is not None
         assert math.isfinite(app.sim.avoid_ms)
+
+
+def test_ship_metrics_reported():
+    from swarmpathfinding.bench.experiment import METRICS, run_trial
+
+    cfg = SimConfig(world_kind="continuous", map_kind="asteroids", n_agents=8, groups=2, seed=3,
+                    planner="gap_graph", chassis="omni", avoidance="rollout", check_every_s=1.0, fow=True)
+    m = run_trial(cfg, time_limit=20.0)
+    for key, _, _ in METRICS:
+        assert key in m, key
+    assert m["frame_avoid_ms"] > 0.0 and m["frame_avoid_p95"] >= m["frame_avoid_ms"] * 0.5
+    assert m["frame_plan_ms"] > 0.0
+    assert 0.0 <= m["stuck_frac"] <= 1.0
+    assert m["cache_hit"] == "" or 0.0 <= m["cache_hit"] <= 1.0
+    assert m["replans_per_s"] > 0.0
+
+
+def test_collision_events_count_onsets_not_frames():
+    sim = Simulation(SimConfig(world_kind="continuous", map_kind="asteroids", n_agents=6, seed=2,
+                               planner="direct", chassis="omni", avoidance="none"))
+    sim.run(max_time=15.0)
+    st = sim.stats
+    # a touch that lasts many frames is one hit
+    assert st.rock_hits <= st.rock_contact_s * 30 + 1e-9
+    assert st.active_ship_s > 0.0
+
+
+def test_ship_swarm_spec():
+    from swarmpathfinding.bench.ship_swarm import AVOID, PLANNERS, spec_for, table
+
+    spec = spec_for("car", 2, quick=True)
+    assert not spec.problems()
+    trials = spec.trials()
+    assert len(trials) == 2 * len(PLANNERS) * len(AVOID["car"])
+    assert all(t.config.chassis == "car" and t.config.map_kind == "asteroids" for t in trials)
+    rows = [{"planner": "gap_graph+rollout", "scenario": 0, "skipped": 0, "success": 1, "makespan": 30.0, "cache_hit": 0.5}]
+    assert "gap_graph+rollout" in table(rows)
+
+
+def test_csv_header_has_every_metric():
+    from swarmpathfinding.bench.runner import _EMPTY_METRICS
+
+    cfg = SimConfig(world_kind="continuous", map_kind="asteroids", n_agents=3, seed=1, planner="direct", chassis="omni")
+    from swarmpathfinding.bench.experiment import run_trial
+
+    assert set(run_trial(cfg, time_limit=2.0)) <= set(_EMPTY_METRICS)

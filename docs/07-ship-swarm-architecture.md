@@ -195,6 +195,8 @@ Each item is one PR, with its own debug view.
 
 The headline experiment: **{gap graph, horizon vis-graph, straight+bug} × {ORCA/AVO, rollouts} × {omni, car}** on randomised asteroid fields with fog and order churn, 100 ships. The where-it-wins heatmap then answers "what to ship in the game" directly.
 
+All seven steps are built. The headline experiment is `uv run python -m swarmpathfinding.bench.ship_swarm`, and its first results are in [08-ship-swarm-results.md](08-ship-swarm-results.md).
+
 ## 10. Open questions for the game
 
 - Ratio of asteroid speed to ship speed (decides how much time-aware gap evaluation matters).
