@@ -106,7 +106,7 @@ class GapGraph:
             for k in range(n):
                 t = k / n
                 sites.append((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t))
-                ids.append(f"border{len(sites)}")
+                ids.append(f"border{len(sites) - len(shapes)}")  # stable while the map size is
                 vels.append((0.0, 0.0))
         self.ids = ids
         self.shapes = shapes
@@ -143,8 +143,10 @@ class GapGraph:
             self.face_gaps.append(mine)
         self.face_tree = shapely.STRtree(self.face_polys) if self.face_polys else None
         self.edge_of = edge_of
-        # shared next-gap tables: goal cell -> {gap: (next gap or GOAL, cost to go)}
-        self.tables: dict[tuple[int, int], dict[int, tuple[int, float]]] = {}
+        # Gap identity that survives rebuilds: the ids of the two rocks (or border
+        # posts) it lies between. The shared next-gap tables are keyed by it.
+        self.key_of = [(ids[g.a], ids[g.b]) if ids[g.a] <= ids[g.b] else (ids[g.b], ids[g.a]) for g in self.gaps]
+        self.index_of = {k: g for g, k in enumerate(self.key_of)}
 
     def _build(self, gap: Gap) -> Gap:
         gap.built = True
@@ -233,8 +235,14 @@ _GRAPHS: dict[int, tuple[tuple, GapGraph]] = {}
 
 
 def gap_graph(belief: BeliefMap, radius: float, now: float) -> GapGraph:
-    """One graph per belief + map version, shared by every planner instance."""
-    key = (belief.generation, int(now / REBUILD_S), radius)
+    """One graph shared by every planner instance and every ship.
+
+    It is rebuilt when a rock is discovered or forgotten, or every REBUILD_S
+    seconds so drifting rocks are followed. A rock seen slightly off its
+    predicted track (which bumps the belief many times a second in fog) waits
+    for the next scheduled rebuild: rebuilding on every bump made most frames
+    that planned pay ~20 ms for a fresh graph plus re-measuring its gaps."""
+    key = (len(belief.obstacles), hash(tuple(belief.obstacles)), int(now / REBUILD_S), radius)
     hit = belief.derived.get("gap_graph")
     if hit is not None and hit[0] == key:
         return hit[1]
@@ -253,7 +261,7 @@ class GapGraphPlanner(BasePathfinder):
         "ship will get there, and are shared between groups through a next-gap table. Ships aim at their own "
         "slot across each gap."
     )
-    overlays = ("gaps by width (red = closed)", "chosen gaps", "search horizon")
+    overlays = ("gaps by width (red = closed)", "chosen gaps", "search horizon", "shared next-gap table (magenta)")
     frees_start = False
     capabilities = {
         ("world", "continuous"): designed("sparse convex rocks: a route is the list of gaps to pass"),
@@ -286,7 +294,12 @@ class GapGraphPlanner(BasePathfinder):
         extra: dict[str, Any] = {"graph": graph, "horizon": (start, self.horizon), "portals": [], "t_plan": now}
         if fs is None or fg is None or fs == fg:
             return self._result([], start, goal, graph, extra, 0, t0, truncated=False)
-        table = graph.tables.setdefault((int(goal.x // GOAL_CELL), int(goal.y // GOAL_CELL)), {})
+        # goal cell -> {gap key: (next gap key or GOAL, cost to go)}; kept across rebuilds
+        tables = belief.derived.setdefault("gap_tables", {})
+        table = tables.setdefault((int(goal.x // GOAL_CELL), int(goal.y // GOAL_CELL)), {})
+        key_of, index_of = graph.key_of, graph.index_of
+        extra["table"] = table
+        extra["fleet_table"] = self
         # A* over gaps. Node = gap index; GOAL = reached the goal's triangle.
         gcost: dict[int, float] = {}
         parent: dict[int, int] = {}
@@ -318,8 +331,8 @@ class GapGraphPlanner(BasePathfinder):
             expansions += 1
             gap = graph.gaps[g]
             mid = gap.mid
-            if g in table:  # someone already solved the rest from here
-                nxt, to_go = table[g]
+            if key_of[g] in table:  # someone already solved the rest from here
+                nxt, to_go = table[key_of[g]]
                 if c + to_go < best_goal:
                     best_goal, goal_via = c + to_go, (g, True)
                 continue
@@ -360,10 +373,14 @@ class GapGraphPlanner(BasePathfinder):
             self.table_hits += 1
             extra["table_hit"] = True
             seen = set(chain)
-            nxt = table[end][0]
-            while nxt != GOAL and nxt not in seen and nxt in table:
-                chain.append(nxt)
-                seen.add(nxt)
+            nxt = table[key_of[end]][0]
+            # follow the remembered gaps while they still exist and are open
+            while nxt != GOAL and nxt in index_of and index_of[nxt] not in seen and nxt in table:
+                g2 = index_of[nxt]
+                if not graph.passable(g2):
+                    break
+                chain.append(g2)
+                seen.add(g2)
                 nxt = table[nxt][0]
         else:
             self.table_misses += 1
@@ -373,7 +390,7 @@ class GapGraphPlanner(BasePathfinder):
             to_go = 0.0
             for k in range(len(chain) - 1, -1, -1):
                 to_go += float(np.linalg.norm(pts[k + 1] - pts[k]))
-                table.setdefault(chain[k], (chain[k + 1] if k + 1 < len(chain) else GOAL, to_go))
+                table[key_of[chain[k]]] = (key_of[chain[k + 1]] if k + 1 < len(chain) else GOAL, to_go)
         extra["table_size"] = len(table)
         return self._result(chain, start, goal, graph, extra, expansions, t0, truncated)
 
@@ -429,3 +446,47 @@ class GapGraphPlanner(BasePathfinder):
         if hz is not None:
             c, r = hz
             pygame.draw.circle(surface, (90, 230, 255), camera.local(c), max(2, int(r * camera.zoom)), 1)
+        GapGraphPlanner._draw_table(surface, camera, ex, graph)
+
+    @staticmethod
+    def _draw_table(surface, camera, ex, graph) -> None:
+        """The shared next-gap table for this ship's goal: every gap someone has
+        already solved, with an arrow to the gap it leads to (magenta). A ship
+        whose search reaches any of them stops searching and follows the arrows."""
+        import pygame
+
+        table = ex.get("table")
+        if table is None:
+            return
+        col = (235, 90, 220)
+
+        def mid(g):
+            gap = graph.gaps[g]
+            if gap.p is not None:
+                return gap.mid
+            return (graph.sites[gap.a] + graph.sites[gap.b]) * 0.5  # not measured (or closed) in this graph
+
+        for key, (nxt, _) in table.items():
+            g = graph.index_of.get(key)
+            if g is None:
+                continue
+            a = camera.local(Vec2(*mid(g)))
+            pygame.draw.circle(surface, col, a, 3)
+            if nxt == GOAL:
+                continue
+            g2 = graph.index_of.get(nxt)
+            if g2 is None:
+                continue
+            b = camera.local(Vec2(*mid(g2)))
+            pygame.draw.line(surface, col, a, b, 1)
+        owner = ex.get("fleet_table")
+        hits = getattr(owner, "table_hits", 0)
+        misses = getattr(owner, "table_misses", 0)
+        if not pygame.font.get_init():
+            pygame.font.init()
+        font = pygame.font.Font(None, 20)
+        this = "reused the table" if ex.get("table_hit") else "searched itself"
+        rate = f"{hits / (hits + misses):.0%}" if hits + misses else "-"
+        txt = f"shared gap table for this goal: {len(table)} gaps  |  this route {this}  |  fleet reuse {rate} ({hits}/{hits + misses})"
+        img = font.render(txt, True, col)
+        surface.blit(img, (10, 10))

@@ -268,8 +268,12 @@ class LiveApp:
             Check("fow", "Fog of war", True, section="Swarm"),
             Check("los", "Vision blocked by walls / rocks", True, section="Swarm"),
             Cycle("avoidance", "Avoidance", list(AVOIDANCE), 0, section="Swarm", display=AVOID_LABEL),
+            Slider("avoid_hz", "Avoidance updates / s", 2, 30, 10, integer=True, section="Swarm"),
+            Slider("rollout_dirs", "Rollout directions", 3, 21, 9, integer=True, section="Swarm"),
+            Slider("rollout_s", "Rollout look-ahead (s)", 0.5, 3.0, 1.5, section="Swarm"),
             Check("show_orca", "Show avoidance (focus agent)", True, section="Swarm"),
             Cycle("chassis", "Physics", list(CHASSIS), 0, section="Swarm", display=CHASSIS_LABEL),
+            Check("car_reverse", "Cars can reverse", True, section="Swarm"),
             Check("show_chassis", "Show ship physics (focus)", True, section="Swarm"),
             Check("chassis_all", "... arrows on every ship", False, section="Swarm"),
             Cycle("planner", "Planner", planners, planners.index(default_planner), section="Planner"),
@@ -344,6 +348,9 @@ class LiveApp:
         forced = any(getattr(_planner_class(p), "forces_avoidance", False) for p in self._pane_planners(vals["planner"]))
         self.panel.get("avoidance").enabled = not forced
         self.panel.get("show_orca").visible = forced or vals["avoidance"] != "none"
+        self.panel.get("avoid_hz").visible = vals["avoidance"] not in ("none", "orca") and not grid
+        self.panel.get("rollout_dirs").visible = vals["avoidance"] == "rollout" and not grid
+        self.panel.get("rollout_s").visible = vals["avoidance"] == "rollout" and not grid
         self.panel.get("density").visible = vals["map_kind"] in DENSITY_MAPS
         self.panel.get("chassis").enabled = not grid
         rocks = not grid and vals["map_kind"] == "asteroids"
@@ -352,6 +359,7 @@ class LiveApp:
         self.panel.get("starts").enabled = int(vals["groups"]) <= 1
         physical = not grid and vals["chassis"] != "kinematic"
         self.panel.get("show_chassis").visible = physical
+        self.panel.get("car_reverse").visible = not grid and vals["chassis"] == "car"
         self.panel.get("chassis_all").visible = physical and bool(vals["show_chassis"])
 
     def _pane_planners(self, first: str) -> list[str]:

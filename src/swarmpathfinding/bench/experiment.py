@@ -36,6 +36,8 @@ METRICS: tuple[tuple[str, str, bool], ...] = (
     ("expansions", "expansions", True),
     ("plans", "plans", True),
     ("overlap_s", "overlap s", True),
+    ("trip_s", "trip time s", True),
+    ("trips_pm", "trips / ship-min", False),
     ("rock_hits_pm", "rock hits / ship-min", True),
     ("ship_hits_pm", "ship hits / ship-min", True),
     ("stuck_frac", "stuck share", True),
@@ -77,6 +79,10 @@ class ExperimentSpec:
     asteroid_speed: tuple[float, float] = (0.5, 1.5)
     churn_s: tuple[float, float] = (0.0, 0.0)  # 0 = no re-orders
     check_every_s: float = 0.0  # route re-check interval for every trial (0 = every step)
+    avoid_hz: float = 10.0  # rock-aware avoidance update rate per ship
+    rollout_dirs: int = 9  # rollout avoidance: directions tried
+    rollout_s: float = 1.5  # rollout avoidance: seconds simulated ahead
+    car_reverse: bool = True  # cars may back up
     time_limit: float = 60.0  # simulated seconds per trial
 
     def as_dict(self) -> dict[str, Any]:
@@ -133,6 +139,10 @@ class ExperimentSpec:
             asteroid_speed=round(rng.uniform(*sorted(self.asteroid_speed)), 2),
             churn_s=round(rng.uniform(*sorted(self.churn_s)), 1),
             check_every_s=self.check_every_s,
+            avoid_hz=self.avoid_hz,
+            rollout_dirs=int(self.rollout_dirs),
+            rollout_s=self.rollout_s,
+            car_reverse=bool(self.car_reverse),
         )
 
     def scenarios(self) -> list[SimConfig]:
@@ -224,6 +234,9 @@ def trial_metrics(sim: Simulation, time_limit: float, wall_s: float) -> dict[str
         "plan_ms_after_edit": round(st.plan_ms_after_edit, 3),
         "overlap_s": round(st.overlap_s, 3),
         "rock_contact_s": round(st.rock_contact_s, 3),
+        # with re-orders, "arrived" only counts the last order; trips count every one
+        "trip_s": round(sum(st.trips) / len(st.trips), 3) if st.trips else time_limit,
+        "trips_pm": round(len(st.trips) / max(len(sc.agents) * sim.now / 60.0, 1e-9), 4),
         "rock_hits_pm": round(st.rock_hits / ship_min, 4),
         "ship_hits_pm": round(st.ship_hits / ship_min, 4),
         "stuck_frac": round(st.stuck_s / max(st.active_ship_s, 1e-9), 4),

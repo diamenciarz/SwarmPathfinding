@@ -69,8 +69,8 @@ NH_EPS = 0.3  # nh_orca: tracking error a car may have around its holonomic velo
 AVO_SAMPLES = (1.0, 0.55, 0.3, 0.13, 0.04, 0.01)  # fractions of tau
 ROLLOUT_S = 1.5  # rollout horizon, seconds
 ROLLOUT_DT = 0.1
-AVOID_EVERY = 3  # frames: each ship re-runs its avoidance every 3rd frame (10 Hz at 30 fps), staggered
 ROLLOUT_ANGLES = (0.0, 0.35, -0.35, 0.8, -0.8, 1.4, -1.4, 2.2, -2.2)  # radians off the wish
+ROLLOUT_FAN = 2.2  # radians: the widest direction tried, either side of the wish
 ROLLOUT_SPEEDS = (1.0, 0.5)  # fractions of the wished speed
 MARGIN = 0.4  # rollout: clearance below which a path starts to cost
 
@@ -484,13 +484,28 @@ def lp_step(
 # ---------------------------------------------------------------- sampled rollouts
 
 
-def _candidates(pref: np.ndarray, vel: np.ndarray) -> np.ndarray:
-    """(n, K, 2) wanted velocities to try for every ship."""
+def rollout_angles(dirs: int) -> tuple[float, ...]:
+    """`dirs` directions spread over +-ROLLOUT_FAN around the wish, straight on first."""
+    dirs = max(1, int(dirs))
+    if dirs == len(ROLLOUT_ANGLES):
+        return ROLLOUT_ANGLES
+    side = (dirs - 1) // 2
+    out = [0.0]
+    for k in range(1, side + 1):
+        a = ROLLOUT_FAN * k / side
+        out += [a, -a]
+    if dirs % 2 == 0:
+        out.append(math.pi)  # an even count adds "turn round"
+    return tuple(out)
+
+
+def _candidates(pref: np.ndarray, vel: np.ndarray, dirs: int = 9) -> np.ndarray:
+    """(n, K, 2) wanted velocities to try for every ship: K = 2 * dirs + 2."""
     speed = np.linalg.norm(pref, axis=1)
     base = np.arctan2(pref[:, 1], pref[:, 0])
     cands = []
     for f in ROLLOUT_SPEEDS:
-        for da in ROLLOUT_ANGLES:
+        for da in rollout_angles(dirs):
             a = base + da
             cands.append(np.stack([np.cos(a), np.sin(a)], axis=1) * (speed * f)[:, None])
     cands.append(np.zeros_like(pref))  # stop
@@ -512,6 +527,10 @@ def rollout_step(
     neighbor_dist: float = 8.0,
     previous: np.ndarray | None = None,
     due: np.ndarray | None = None,
+    dirs: int = len(ROLLOUT_ANGLES),
+    horizon: float = ROLLOUT_S,
+    gears: np.ndarray | None = None,
+    rev_ts: np.ndarray | None = None,
 ) -> tuple[np.ndarray, AvoidDebug | None]:
     """Pick, for every active ship, the wanted velocity whose predicted path
     (through the chassis model) is clear and makes the most progress."""
@@ -523,9 +542,17 @@ def rollout_step(
     idx = np.nonzero(want)[0]
     if not len(idx):
         return out, dbg
-    cands = _candidates(pref[idx], vel[idx])  # (m, K, 2)
-    steps = int(round(ROLLOUT_S / ROLLOUT_DT))
-    paths = chassis.rollout_batch(pos[idx], vel[idx], headings[idx], steers[idx], cands, ROLLOUT_S, ROLLOUT_DT)  # (m, K, S, 2)
+    cands = _candidates(pref[idx], vel[idx], dirs)  # (m, K, 2)
+    steps = int(round(horizon / ROLLOUT_DT))
+    if gears is not None and not chassis.holonomic:
+        # cars can also back up: try reversing straight and at either lock
+        back = headings[idx] + math.pi
+        rev = [np.stack([np.cos(back + d), np.sin(back + d)], axis=1) * chassis.params.reverse_speed for d in (0.0, 0.6, -0.6)]
+        cands = np.concatenate([cands, np.stack(rev, axis=1)], axis=1)
+        paths = chassis.rollout_batch(pos[idx], vel[idx], headings[idx], steers[idx], cands, horizon, ROLLOUT_DT,
+                                      gear=gears[idx], rev_t=rev_ts[idx])
+    else:
+        paths = chassis.rollout_batch(pos[idx], vel[idx], headings[idx], steers[idx], cands, horizon, ROLLOUT_DT)  # (m, K, S, 2)
     times = (np.arange(steps) + 1) * ROLLOUT_DT
     radius = float(radius)
     vmax = chassis.params.max_speed
@@ -535,7 +562,7 @@ def rollout_step(
     for row, i in enumerate(idx):
         path = paths[row]  # (K, S, 2)
         clear = np.full(path.shape[:2], np.inf)
-        near = rocks.near(pos[i], vmax * ROLLOUT_S + radius + 0.5)
+        near = rocks.near(pos[i], vmax * horizon + radius + 0.5)
         reacted = [np.array(rocks.grown(int(j), radius)) for j in near if j >= rocks.n_edges]
         if len(near):
             nrm, off = rocks.planes(near, radius)  # (R, E, 2), (R, E)
@@ -554,7 +581,7 @@ def rollout_step(
         wish = pref[i]
         wn = float(np.hypot(*wish))
         wdir = wish / wn
-        progress = ((path[:, -1, :] - pos[i]) * wdir).sum(1) / (wn * ROLLOUT_S)  # 1 = full speed straight on
+        progress = ((path[:, -1, :] - pos[i]) * wdir).sum(1) / (wn * horizon)  # 1 = full speed straight on
         stray = np.linalg.norm(cands[row] - wish, axis=1) / max(wn, 1e-6)
         crowd = (np.clip(MARGIN - clear, 0.0, None) ** 2).mean(1) / (MARGIN * MARGIN)
         collide = np.where(first < steps, 4.0 + 6.0 * (1.0 - first / steps), 0.0)

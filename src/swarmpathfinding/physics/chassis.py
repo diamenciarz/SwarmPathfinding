@@ -49,6 +49,13 @@ class ChassisParams:
     min_turn_speed: float = 1.5  # car: creep speed used to turn round when facing away
     reverse_speed: float = 2.0  # car: speed of the back-up manoeuvre when stuck nose-first
     reverse_s: float = 0.8  # car: how long that manoeuvre lasts
+    # car: three-point turns. A wish more than rev_on radians off the nose (at low
+    # speed) makes the car back up at full lock, swinging its nose towards the
+    # wish, until it is within rev_off (or rev_max_s passes), then drive on.
+    allow_reverse: bool = True
+    rev_on: float = 2.0
+    rev_off: float = 0.9
+    rev_max_s: float = 1.5
 
     def turn_radius(self) -> float:
         return self.wheelbase / math.tan(self.max_steer)
@@ -220,11 +227,30 @@ class CarChassis(Chassis):
             return base
         return min(base, tight * (0.5 + 0.5 * max(0.0, cos_turn)))
 
-    def _plan(self, speed_fwd: float, heading: float, steer: float, wanted, dt):
-        """(new steer, target forward speed, forward accel) for one step."""
+    def _plan(self, speed_fwd: float, heading: float, steer: float, wanted, dt, state: dict | None = None):
+        """(new steer, target forward speed, forward accel) for one step.
+        `state` carries the gear for three-point turns."""
         p = self.params
         wx, wy = wanted
         want_speed = min(math.hypot(wx, wy), p.max_speed)
+        if state is not None and p.allow_reverse and want_speed >= 1e-3:
+            alpha = _wrap(math.atan2(wy, wx) - heading)
+            if state.get("gear", 1) == 1:
+                if abs(alpha) > p.rev_on and speed_fwd < p.min_turn_speed + 0.5:
+                    state["gear"], state["rev_t"] = -1, 0.0
+            else:
+                state["rev_t"] = state.get("rev_t", 0.0) + dt
+                if abs(alpha) < p.rev_off or state["rev_t"] > p.rev_max_s:
+                    state["gear"] = 1
+            if state.get("gear", 1) == -1:
+                # back up at full lock: with v < 0 this swings the nose towards the wish
+                steer_cmd = -math.copysign(p.max_steer, alpha)
+                step = p.steer_rate * dt
+                steer += max(-step, min(step, steer_cmd - steer))
+                target = -min(p.reverse_speed, max(want_speed, 1.0))
+                err = target - speed_fwd
+                a = max(-p.max_brake, min(p.max_accel, err / p.response))
+                return steer, target, a
         if want_speed < 1e-3:
             target, steer_cmd = 0.0, steer
         else:
@@ -261,8 +287,8 @@ class CarChassis(Chassis):
         vx, vy = body.velocity.x, body.velocity.y
         fwd = vx * hx + vy * hy
         lat = vx * nx + vy * ny
-        steer, target, a_fwd = self._plan(fwd, heading, state.get("steer", 0.0), wanted, dt)
-        if state.get("reverse_left", 0.0) > 0.0:
+        steer, target, a_fwd = self._plan(fwd, heading, state.get("steer", 0.0), wanted, dt, state)
+        if state.get("reverse_left", 0.0) > 0.0 and state.get("gear", 1) == 1:
             # Backing out: wheels turned the other way, so the nose swings towards the wish.
             state["reverse_left"] -= dt
             steer = -steer
@@ -285,13 +311,14 @@ class CarChassis(Chassis):
         x, y = pos
         vx, vy = vel
         steer = state.get("steer", 0.0)
+        gear = {"gear": state.get("gear", 1), "rev_t": state.get("rev_t", 0.0)}
         out = []
         for _ in range(max(1, int(round(horizon / dt)))):
             hx, hy = math.cos(heading), math.sin(heading)
             nx, ny = -hy, hx
             fwd = vx * hx + vy * hy
             lat = vx * nx + vy * ny
-            steer, _, a_fwd = self._plan(fwd, heading, steer, wanted, dt)
+            steer, _, a_fwd = self._plan(fwd, heading, steer, wanted, dt, gear)
             a_lat = max(-p.grip, min(p.grip, -lat / dt))
             vx += (a_fwd * hx + a_lat * nx) * dt
             vy += (a_fwd * hy + a_lat * ny) * dt
@@ -301,8 +328,9 @@ class CarChassis(Chassis):
             out.append((x, y))
         return out
 
-    def rollout_batch(self, pos, vel, heading, steer, wanted, horizon, dt):
-        """Same model as `control` + `_plan`, for many ships and wishes at once."""
+    def rollout_batch(self, pos, vel, heading, steer, wanted, horizon, dt, gear=None, rev_t=None):
+        """Same model as `control` + `_plan`, for many ships and wishes at once.
+        `gear` / `rev_t` (n,) carry each ship's three-point-turn state."""
         p = self.params
         steps = max(1, int(round(horizon / dt)))
         n, k = wanted.shape[:2]
@@ -313,12 +341,21 @@ class CarChassis(Chassis):
         want_speed = np.minimum(np.hypot(wanted[..., 0], wanted[..., 1]), p.max_speed)
         want_ang = np.arctan2(wanted[..., 1], wanted[..., 0])
         moving = want_speed >= 1e-3
+        gr = np.broadcast_to((np.ones(n) if gear is None else np.asarray(gear, float))[:, None], (n, k)).copy()
+        rt = np.broadcast_to((np.zeros(n) if rev_t is None else np.asarray(rev_t, float))[:, None], (n, k)).copy()
         out = np.empty((n, k, steps, 2))
         for s in range(steps):
             hx, hy = np.cos(th), np.sin(th)
             fwd = v[..., 0] * hx + v[..., 1] * hy
             lat = -v[..., 0] * hy + v[..., 1] * hx
             alpha = (want_ang - th + np.pi) % (2 * np.pi) - np.pi
+            if p.allow_reverse:
+                rt = np.where(gr < 0, rt + dt, rt)
+                to_rev = (gr > 0) & moving & (np.abs(alpha) > p.rev_on) & (fwd < p.min_turn_speed + 0.5)
+                to_fwd = (gr < 0) & ((np.abs(alpha) < p.rev_off) | (rt > p.rev_max_s) | ~moving)
+                rt = np.where(to_rev, 0.0, rt)
+                gr = np.where(to_rev, -1.0, np.where(to_fwd, 1.0, gr))
+            rev = gr < 0
             look = np.maximum(1.0, np.abs(fwd) * 0.5)
             cmd = np.where(moving, np.arctan2(2.0 * p.wheelbase * np.sin(alpha), look), st)
             target = want_speed * np.maximum(0.0, np.cos(alpha))
@@ -327,10 +364,13 @@ class CarChassis(Chassis):
             curv = np.abs(np.tan(cmd)) / p.wheelbase
             target = np.where(curv > 1e-6, np.minimum(target, np.sqrt(p.grip * 0.9 / np.maximum(curv, 1e-6))), target)
             target = np.where(moving, target, 0.0)
+            cmd = np.where(rev, -np.copysign(p.max_steer, alpha), cmd)
+            target = np.where(rev, -np.minimum(p.reverse_speed, np.maximum(want_speed, 1.0)), target)
             step = p.steer_rate * dt
             st = st + np.clip(cmd - st, -step, step)
             err = target - fwd
             a_fwd = np.where(err >= 0.0, np.minimum(err / p.response, p.max_accel), np.maximum(err / p.response, -p.max_brake))
+            a_fwd = np.where(rev, np.clip(err / p.response, -p.max_brake, p.max_accel), a_fwd)
             a_lat = np.clip(-lat / dt, -p.grip, p.grip)
             v[..., 0] += (a_fwd * hx - a_lat * hy) * dt
             v[..., 1] += (a_fwd * hy + a_lat * hx) * dt

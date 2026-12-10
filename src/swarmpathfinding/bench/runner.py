@@ -255,7 +255,7 @@ _EMPTY_METRICS = {
     k: 0
     for k in (
         "success", "arrived_frac", "makespan", "mean_arrival", "path_len", "plan_ms", "expansions", "plans",
-        "plan_failures", "plan_ms_after_edit", "overlap_s", "rock_contact_s", "rock_hits_pm", "ship_hits_pm",
+        "plan_failures", "plan_ms_after_edit", "overlap_s", "trip_s", "trips_pm", "rock_contact_s", "rock_hits_pm", "ship_hits_pm",
         "stuck_frac", "frame_plan_ms", "frame_plan_p95", "frame_avoid_ms", "frame_avoid_p95", "replans_per_s",
         "cache_hit", "orders", "sim_time", "wall_s",
     )

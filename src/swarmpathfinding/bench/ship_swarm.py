@@ -33,6 +33,8 @@ COLUMNS = [
     ("success", "all arrived", "{:.0%}"),
     ("arrived_frac", "arrived", "{:.0%}"),
     ("makespan", "makespan s", "{:.1f}"),
+    ("trips_pm", "trips/ship-min", "{:.2f}"),
+    ("trip_s", "trip s", "{:.1f}"),
     ("rock_hits_pm", "rock hits/ship-min", "{:.2f}"),
     ("ship_hits_pm", "ship hits/ship-min", "{:.2f}"),
     ("stuck_frac", "stuck", "{:.1%}"),

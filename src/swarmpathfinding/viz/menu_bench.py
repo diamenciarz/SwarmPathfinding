@@ -366,7 +366,7 @@ class ResultsTab:
         self.list_scroll = 0
         self._list_rect = pygame.Rect(0, 0, 0, 0)
         self._list_h = 0
-        self._trial_rows: list[tuple[pygame.Rect, int]] = []
+        self._trial_rows: list[tuple[pygame.Rect, int, str | None]] = []
         self._random_rect = pygame.Rect(0, 0, 0, 0)
         self._export_rect = pygame.Rect(0, 0, 0, 0)
         self._open_rect = pygame.Rect(0, 0, 0, 0)
@@ -384,16 +384,23 @@ class ResultsTab:
         return self.loaded_from or "no results yet"
 
     def open_last_csv(self) -> None:
+        """Open the newest CSV; each further click opens the next older one
+        (e.g. the omni and the car halves of the ship-swarm experiment)."""
         files = sorted(Path(OUT_DIR).glob("*.csv")) if Path(OUT_DIR).exists() else []
         files = [f for f in files if not f.name.endswith("_summary.csv")]
         if not files:
             self.message = f"No CSV in {OUT_DIR}"
             return
-        self.loaded_rows = A.read_rows(files[-1])
-        self.loaded_from = files[-1].name
+        names = [f.name for f in files]
+        k = len(files) - 1
+        if self.loaded_from in names:
+            k = (names.index(self.loaded_from) - 1) % len(files)
+        self.loaded_rows = A.read_rows(files[k])
+        self.loaded_from = files[k].name
+        self.list_scroll = 0
         if self.menu.runner is not None and not self.menu.runner.running:
             self.menu.runner = None
-        self.message = f"Loaded {files[-1]}"
+        self.message = f"Loaded {files[k]}  ({len(files) - k} of {len(files)}, newest first; click again for older)"
 
     def load_trial(self, scenario: int, planner: str | None = None) -> None:
         rows = [r for r in self.rows() if int(r["scenario"]) == scenario]
@@ -437,9 +444,10 @@ class ResultsTab:
         elif self._open_rect.collidepoint(pos):
             self.open_last_csv()
         elif self._list_rect.collidepoint(pos):
-            for rect, sc in self._trial_rows:
+            for rect, sc, planner in self._trial_rows:
                 if rect.collidepoint(pos):
-                    self.load_trial(sc)
+                    self.load_trial(sc, planner)
+                    return
 
     # ------------------------------------------------------------ drawing
 
@@ -454,7 +462,7 @@ class ResultsTab:
         self._random_rect = pygame.Rect(self._export_rect.x - 180, area.y + 2, 170, 28)
         _button(surface, self._random_rect, "Load random trial", m.small, mouse, primary=True, enabled=bool(rows))
         _button(surface, self._export_rect, "Export summary", m.small, mouse, enabled=bool(rows))
-        _button(surface, self._open_rect, "Open last CSV", m.small, mouse)
+        _button(surface, self._open_rect, "Open CSV (older)" if self.loaded_from else "Open last CSV", m.small, mouse)
         top = area.y + 38
         if self.message:
             _text(surface, self.message, (area.x, top), m.small, PANEL_MUTED)
@@ -596,7 +604,7 @@ class ResultsTab:
 
     def _draw_trials(self, surface, rect, rows, colors, mouse) -> None:
         m = self.menu
-        _text(surface, "SCENARIOS  (click one to load it with its winner)", (rect.x, rect.y + 4), m.small, ACCENT)
+        _text(surface, "SCENARIOS  (click a run to open it in the lab, or the row for its winner)", (rect.x, rect.y + 4), m.small, ACCENT)
         self._list_rect = pygame.Rect(rect.x, rect.y + 26, rect.width, rect.height - 26)
         win = A.winners(rows)
         by_sc: dict[int, list[dict]] = {}
@@ -610,14 +618,9 @@ class ResultsTab:
         for sc in sorted(by_sc):
             rs = by_sc[sc]
             r0 = rs[0]
-            h = line * 2 + 6
-            box = pygame.Rect(rect.x, y, rect.width - 6, h)
-            if box.collidepoint(mouse) and self._list_rect.collidepoint(mouse):
-                pygame.draw.rect(surface, ROW_HOT, box, border_radius=4)
-            world = "grid" if r0["world_kind"] == "grid" else "polygons"
-            fog = "fog" if str(r0["fow"]) in ("True", "1", "true") else "full"
-            _text(surface, f"#{sc}  {r0['map_kind']} ({world}), {r0['n_agents']} agents, {r0['starts']}, {fog}, seed {r0['seed']}", (box.x + 6, box.y + 3), m.small, PANEL_FG)
-            x = box.x + 6
+            # lay the runs out first (wrapping), so the row knows its height
+            items = []
+            x, row = rect.x + 6, 1
             for r in rs:
                 if int(r.get("skipped", 0)):
                     txt, color = f"{_label(r['planner'])}: n/a", PANEL_MUTED
@@ -626,9 +629,32 @@ class ResultsTab:
                     txt = f"{_label(r['planner'])}: {float(r['makespan']):.1f} s" if ok else f"{_label(r['planner'])}: fail"
                     color = FIT_OK if r["planner"] in win.get(sc, []) else (PANEL_MUTED if ok else FIT_CANNOT)
                 img = m.small.render(txt, True, color)
-                surface.blit(img, (x, box.y + 3 + line))
+                if x + img.get_width() > rect.right - 12 and x > rect.x + 6:
+                    x, row = rect.x + 6, row + 1
+                items.append((img, x, row, r))
                 x += img.get_width() + 14
-            self._trial_rows.append((box, sc))
+            h = line * (row + 1) + 6
+            box = pygame.Rect(rect.x, y, rect.width - 6, h)
+            if box.collidepoint(mouse) and self._list_rect.collidepoint(mouse):
+                pygame.draw.rect(surface, ROW_HOT, box, border_radius=4)
+            world = "grid" if r0["world_kind"] == "grid" else "polygons"
+            fog = "fog" if str(r0["fow"]) in ("True", "1", "true") else "full"
+            ships = ""
+            if r0.get("chassis") in ("omni", "car"):
+                churn = float(r0.get("churn_s") or 0)
+                ships = f", {r0['chassis']} ships in {r0.get('groups', 1)} groups" + (f", re-order every {churn:g} s" if churn else "")
+            _text(surface, f"#{sc}  {r0['map_kind']} ({world}), {r0['n_agents']} agents, {r0['starts']}, {fog}, seed {r0['seed']}{ships}", (box.x + 6, box.y + 3), m.small, PANEL_FG)
+            runs = []
+            for img, ix, irow, r in items:
+                iy = box.y + 3 + line * irow
+                hit = pygame.Rect(ix - 3, iy - 1, img.get_width() + 6, line + 2)
+                if hit.collidepoint(mouse) and self._list_rect.collidepoint(mouse):
+                    pygame.draw.rect(surface, CARD_EDGE, hit, 1, border_radius=3)
+                surface.blit(img, (ix, iy))
+                if not int(r.get("skipped", 0)):
+                    runs.append((hit, sc, r["planner"]))
+            self._trial_rows.extend(runs)
+            self._trial_rows.append((box, sc, None))
             y += h + 2
         self._list_h = y + self.list_scroll - self._list_rect.y
         surface.set_clip(prev)
