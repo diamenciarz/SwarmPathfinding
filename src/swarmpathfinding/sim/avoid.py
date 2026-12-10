@@ -1,0 +1,572 @@
+"""Local avoidance for ship swarms: ships dodge each other *and* the rocks.
+
+The plain ``orca`` mode (sim/orca.py) only makes agents dodge each other and
+leaves the rocks to the route. Ships with inertia need more: a drifting rock
+does not dodge back, and a ship that brakes late hits it anyway. This module
+adds four avoidance modes on top of the same 2D linear program:
+
+``orca_rocks``
+    ORCA between ships, plus one *non-reciprocal* velocity-obstacle line per
+    nearby rock. The ship takes all of the responsibility (the rock will not
+    move aside), and looks further ahead for rocks than for ships: about its
+    stopping time plus half a second.
+
+``avo``
+    Acceleration-velocity obstacles (van den Berg, Snape, Guy, Manocha 2011).
+    A plain velocity obstacle assumes the ship can switch to its new velocity
+    at once. An omni ship cannot: its thrust closes a velocity error with a
+    time constant ``delta`` (``ChassisParams.response``), so its relative
+    position follows ``p(t) = v' t + delta (v - v')(1 - exp(-t/delta))``. The
+    AVO is the set of new velocities ``v'`` for which that curve hits the
+    obstacle within ``tau``. Near obstacles it is wider than the VO: it starts
+    turning earlier because it knows the turn itself takes time.
+
+``nh_orca``
+    Non-holonomic ORCA (Alonso-Mora et al. 2010) for cars. A car cannot drive
+    sideways, so it only offers ORCA the velocities it could track within a
+    small error ``NH_EPS``: a fan around its heading, slower the further it
+    points away. Every radius is grown by that tracking error. For an omni
+    ship it is the same as ``orca_rocks`` with a slightly bigger radius.
+
+``rollout``
+    Sampled control rollouts (a dynamic-window / context-steering hybrid). For
+    each ship, about twenty wanted velocities around the preferred one are fed
+    through the chassis model for ``ROLLOUT_S`` seconds. Each predicted path is
+    checked against the predicted rocks and neighbours, then scored on progress,
+    clearance and how far it strays from the wish; the best is used. It is the
+    only mode that sees the car's real turning circle.
+
+Rocks come from the fleet's shared belief: what the ships last saw, coasted
+along the remembered velocity, and grown by its age uncertainty.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from swarmpathfinding.sim.orca import EPS, PERTURB, Line, _lp2, _lp3, orca_lines
+
+AVOIDANCE = ("none", "orca", "orca_rocks", "avo", "nh_orca", "rollout")
+AVOID_LABEL = {
+    "none": "none",
+    "orca": "ORCA (ships only)",
+    "orca_rocks": "ORCA + rock VOs",
+    "avo": "AVO (accel-aware)",
+    "nh_orca": "NH-ORCA (car fan)",
+    "rollout": "Control rollouts",
+}
+AVOID_SHORT = {"orca": "ORCA", "orca_rocks": "ORCA+rocks", "avo": "AVO", "nh_orca": "NH-ORCA", "rollout": "rollouts"}
+ROCK_MODES = ("orca_rocks", "avo", "nh_orca", "rollout")
+
+TAU_AGENT = 1.0  # seconds: ships look this far ahead for each other (like plain ORCA)
+ROCK_EXTRA = 0.5  # seconds added to the stopping time for rocks
+TAU_MIN = 0.6  # never look less far ahead than this for rocks
+ESCAPE_S = 0.4  # a ship inside a rock's margin leaves it within about this long
+NH_EPS = 0.3  # nh_orca: tracking error a car may have around its holonomic velocity
+AVO_SAMPLES = (1.0, 0.55, 0.3, 0.13, 0.04, 0.01)  # fractions of tau
+ROLLOUT_S = 1.5  # rollout horizon, seconds
+ROLLOUT_DT = 0.1
+AVOID_EVERY = 3  # frames: each ship re-runs its avoidance every 3rd frame (10 Hz at 30 fps), staggered
+ROLLOUT_ANGLES = (0.0, 0.35, -0.35, 0.8, -0.8, 1.4, -1.4, 2.2, -2.2)  # radians off the wish
+ROLLOUT_SPEEDS = (1.0, 0.5)  # fractions of the wished speed
+MARGIN = 0.4  # rollout: clearance below which a path starts to cost
+
+
+# ---------------------------------------------------------------- convex geometry
+
+
+def hull(points: np.ndarray) -> np.ndarray:
+    """Convex hull (counter-clockwise, no repeat) of an (n, 2) array."""
+    pts = sorted(set(map(tuple, np.round(points, 9))))
+    if len(pts) <= 2:
+        return np.array(pts, dtype=float)
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper: list = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return np.array(lower[:-1] + upper[:-1], dtype=float)
+
+
+def inflate(poly: np.ndarray, r: float) -> np.ndarray:
+    """Grow a CCW convex polygon by `r` with mitred corners (each edge moves out
+    by exactly r; sharp corners are capped so they stay within 2r)."""
+    if r <= 0.0:
+        return poly
+    n = len(poly)
+    nxt = np.roll(poly, -1, axis=0)
+    e = nxt - poly
+    e /= np.maximum(np.linalg.norm(e, axis=1, keepdims=True), EPS)
+    nrm = np.stack([e[:, 1], -e[:, 0]], axis=1)  # outward for CCW
+    prev = np.roll(nrm, 1, axis=0)
+    bis = prev + nrm
+    bl = np.linalg.norm(bis, axis=1, keepdims=True)
+    cos_half = np.clip(bl / 2.0, 0.5, 1.0)
+    bis = bis / np.maximum(bl, EPS)
+    out = poly + bis * (r / cos_half)
+    return out if n >= 3 else poly
+
+
+def disc_poly(r: float, sides: int = 12) -> np.ndarray:
+    """A polygon that circumscribes a disc of radius r."""
+    k = np.arange(sides)
+    rr = r / math.cos(math.pi / sides)
+    return np.stack([rr * np.cos(2 * math.pi * k / sides), rr * np.sin(2 * math.pi * k / sides)], axis=1)
+
+
+# ---------------------------------------------------------------- obstacles in velocity space
+# The per-ship work below runs on tiny polygons (about 10 points), where plain
+# Python tuples are several times faster than numpy calls.
+
+
+def _hull(pts: list) -> list:
+    """Convex hull, CCW, of a list of (x, y) tuples (monotone chain)."""
+    pts = sorted(pts)
+    if len(pts) <= 2:
+        return pts
+    lower: list = []
+    for p in pts:
+        while len(lower) >= 2 and (lower[-1][0] - lower[-2][0]) * (p[1] - lower[-2][1]) - (lower[-1][1] - lower[-2][1]) * (p[0] - lower[-2][0]) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper: list = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and (upper[-1][0] - upper[-2][0]) * (p[1] - upper[-2][1]) - (upper[-1][1] - upper[-2][1]) * (p[0] - upper[-2][0]) <= 0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _closest(poly: list, wx: float, wy: float):
+    """(closest boundary point, outward normal of that edge, inside?) for a CCW convex polygon."""
+    best = None
+    inside = True
+    n = len(poly)
+    for k in range(n):
+        ax, ay = poly[k]
+        bx, by = poly[(k + 1) % n]
+        ex, ey = bx - ax, by - ay
+        if ex * (wy - ay) - ey * (wx - ax) < 0.0:
+            inside = False
+        ll = ex * ex + ey * ey
+        t = ((wx - ax) * ex + (wy - ay) * ey) / ll if ll > EPS else 0.0
+        t = min(max(t, 0.0), 1.0)
+        qx, qy = ax + ex * t, ay + ey * t
+        d = (qx - wx) ** 2 + (qy - wy) ** 2
+        if best is None or d < best[0]:
+            best = (d, qx, qy, ex, ey)
+    _, qx, qy, ex, ey = best
+    el = math.hypot(ex, ey) or 1.0
+    return (qx, qy), (ey / el, -ex / el), inside
+
+
+def vo_polygon(rel: list, tau: float, vmax: float) -> list:
+    """Truncated velocity obstacle of the inflated, relative obstacle `rel`
+    (CCW polygon around the ship at the origin): every relative velocity that
+    reaches it within tau. Equal to the hull of rel/tau and a far copy of rel,
+    because the union of s*rel for s >= 1/tau is convex."""
+    dmin = min(math.hypot(x, y) for x, y in rel)
+    far = max(4.0 * vmax / max(dmin, 0.05), 2.0 / tau)
+    it = 1.0 / tau
+    return _hull([(x * it, y * it) for x, y in rel] + [(x * far, y * far) for x, y in rel])
+
+
+def avo_polygon(rel: list, v_rel, tau: float, delta: float) -> list:
+    """Acceleration-velocity obstacle: new relative velocities v' whose
+    exponential approach from v_rel (time constant delta) hits `rel` within
+    tau. Sampled at a few times and wrapped in a hull (slightly conservative)."""
+    vx, vy = v_rel
+    pts = []
+    for f in AVO_SAMPLES:
+        t = f * tau
+        h = delta * (1.0 - math.exp(-t / delta))
+        g = t - h
+        if g <= 1e-9:
+            continue
+        ig = 1.0 / g
+        pts += [((x - vx * h) * ig, (y - vy * h) * ig) for x, y in rel]
+    return _hull(pts)
+
+
+def line_from_obstacle(region: list, w, v_self, share: float) -> Line:
+    """ORCA half-plane from a convex velocity obstacle `region` and the current
+    relative velocity w: push the velocity out along the shortest way past the
+    boundary, taking `share` of the push (1 for rocks, 0.5 between ships)."""
+    (qx, qy), edge_n, inside = _closest(region, w[0], w[1])
+    ux, uy = qx - w[0], qy - w[1]
+    ul = math.hypot(ux, uy)
+    if ul < EPS:
+        nx, ny = edge_n
+    elif inside:
+        nx, ny = ux / ul, uy / ul
+    else:
+        nx, ny = -ux / ul, -uy / ul
+    return Line(v_self[0] + share * ux, v_self[1] + share * uy, ny, -nx)
+
+
+def escape_line(rel: list, v_other) -> Line:
+    """The ship is already inside the obstacle's margin: leave it along the
+    shortest way out within about ESCAPE_S."""
+    (qx, qy), edge_n, _ = _closest(rel, 0.0, 0.0)
+    d = math.hypot(qx, qy)
+    nx, ny = (qx / d, qy / d) if d > EPS else edge_n
+    s = d / ESCAPE_S
+    return Line(v_other[0] + nx * s, v_other[1] + ny * s, ny, -nx)
+
+
+@dataclass(slots=True)
+class Rocks:
+    """The rocks the fleet believes in right now, ready for avoidance."""
+
+    polys: list[np.ndarray]  # CCW convex outlines at `now` (uncertainty included)
+    vel: np.ndarray  # (m, 2)
+    center: np.ndarray  # (m, 2)
+    reach: np.ndarray  # (m,) outline radius around the center
+    _grown: dict = field(default_factory=dict)
+    n_edges: int = 0  # the first n_edges entries are the map's edge walls (not drawn)
+
+    @classmethod
+    def from_belief(cls, belief, now: float, size: tuple[float, float] | None = None) -> Rocks:
+        """Believed rocks at `now`; with `size`, the map's edges are added as four
+        still walls (ships know where the map ends)."""
+        polys, vel, cen, reach = [], [], [], []
+        if size is not None:
+            w, h = size
+            for x0, y0, x1, y1 in ((-2, -2, w + 2, 0), (-2, h, w + 2, h + 2), (-2, 0, 0, h), (w, 0, w + 2, h)):
+                poly = np.array([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], dtype=float)
+                c = poly.mean(axis=0)
+                polys.append(poly)
+                vel.append((0.0, 0.0))
+                cen.append(c)
+                reach.append(float(np.max(np.linalg.norm(poly - c, axis=1))))
+        for rec in belief.obstacles.values():
+            pos = rec.ghost_position(now)
+            d = pos - rec.position
+            pts = np.array([(v.x + d.x, v.y + d.y) for v in rec.vertices], dtype=float)
+            if len(pts) < 3:
+                continue
+            poly = hull(pts)
+            grow = rec.uncertainty(now)
+            if grow > 1e-3:
+                poly = inflate(poly, grow)
+            c = poly.mean(axis=0)
+            polys.append(poly)
+            vel.append((rec.velocity.x, rec.velocity.y))
+            cen.append(c)
+            reach.append(float(np.max(np.linalg.norm(poly - c, axis=1))))
+        if not polys:
+            return cls([], np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0))
+        return cls(polys, np.array(vel), np.array(cen), np.array(reach), n_edges=4 if size is not None else 0)
+
+    @classmethod
+    def from_belief_empty(cls) -> Rocks:
+        return cls([], np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0))
+
+    def grown(self, j: int, r: float) -> list:
+        """Rock j grown by r, as a list of (x, y) (cached per radius)."""
+        key = (j, round(r, 6))
+        out = self._grown.get(key)
+        if out is None:
+            out = [tuple(map(float, q)) for q in inflate(self.polys[j], r)]
+            self._grown[key] = out
+        return out
+
+    def planes(self, idx, r: float) -> tuple[np.ndarray, np.ndarray]:
+        """Edge normals (R, E, 2) and offsets (R, E) of rocks `idx` grown by r,
+        padded so that one numpy call can test many points against all of them
+        (a point is inside a rock when every n.x - off <= 0)."""
+        rows = []
+        for j in idx:
+            key = (int(j), round(r, 6), "planes")
+            hp = self._grown.get(key)
+            if hp is None:
+                poly = np.array(self.grown(int(j), r))
+                e = np.roll(poly, -1, axis=0) - poly
+                e /= np.maximum(np.linalg.norm(e, axis=1, keepdims=True), EPS)
+                nrm = np.stack([e[:, 1], -e[:, 0]], axis=1)
+                hp = (nrm, (poly * nrm).sum(1))
+                self._grown[key] = hp
+            rows.append(hp)
+        m = max(len(h[1]) for h in rows)
+        nrm = np.zeros((len(rows), m, 2))
+        off = np.full((len(rows), m), np.inf)
+        for k, (nn, oo) in enumerate(rows):
+            nrm[k, : len(oo)] = nn
+            off[k, : len(oo)] = oo
+        return nrm, off
+
+    def near(self, p: np.ndarray, dist: float) -> np.ndarray:
+        if not len(self.polys):
+            return np.zeros(0, dtype=int)
+        gap = np.linalg.norm(self.center - p, axis=1) - self.reach
+        return np.nonzero(gap < dist)[0]
+
+
+# ---------------------------------------------------------------- the LP modes
+
+
+@dataclass(slots=True)
+class AvoidDebug:
+    """What the focus ship's avoidance saw. Shares its first fields with
+    OrcaDebug so the ORCA view can draw the half-planes."""
+
+    agent: int
+    lines: list[Line]
+    pref: tuple[float, float]
+    new: tuple[float, float]
+    max_speed: float
+    neighbors: list[int]
+    n_walls: int = 0
+    mode: str = ""
+    rocks: list[np.ndarray] = field(default_factory=list)  # inflated outlines of the rocks it reacted to
+    fan: list[np.ndarray] = field(default_factory=list)  # (rollout) every candidate's predicted path
+    costs: list[float] = field(default_factory=list)
+    chosen: int = -1
+    hit: list[bool] = field(default_factory=list)  # (rollout) does the candidate collide
+
+
+def _nh_lines(heading: float, vmax: float) -> list[Line]:
+    """The velocities a car can track: a fan around its heading (CCW polygon,
+    every edge a hard half-plane). It keeps a sliver behind the origin so that
+    stopping is always allowed."""
+    fan = [(1.0, 0.0), (0.8, 0.35), (0.45, 0.6), (0.0, 0.3), (-0.08, 0.0), (0.0, -0.3), (0.45, -0.6), (0.8, -0.35)]
+    c, s = math.cos(heading), math.sin(heading)
+    pts = [(vmax * (x * c - y * s), vmax * (x * s + y * c)) for x, y in fan]
+    lines = []
+    for k, a in enumerate(pts):
+        b = pts[(k + 1) % len(pts)]
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        n = math.hypot(dx, dy) or 1.0
+        lines.append(Line(a[0], a[1], dx / n, dy / n))  # CCW: inside is on the left
+    return lines
+
+
+def _solve(lines: list[Line], pref, vmax: float, n_hard: int) -> tuple[float, float]:
+    """Like orca.solve, but if the hard lines (rocks, car fan) cannot all hold
+    it relaxes those too instead of returning nonsense."""
+    result = [0.0, 0.0]
+    fail = _lp2(lines, vmax, pref, False, result)
+    if fail < len(lines):
+        if fail < n_hard:
+            n_hard = 0
+            result = [0.0, 0.0]
+            fail = _lp2(lines, vmax, pref, False, result)
+            if fail < len(lines):
+                _lp3(lines, 0, fail, vmax, result)
+        else:
+            _lp3(lines, n_hard, fail, vmax, result)
+    return result[0], result[1]
+
+
+def rock_tau(chassis, speed: float | None = None) -> float:
+    """How far ahead a ship looks for rocks: the time it needs to stop from
+    `speed` (default: top speed), plus ROCK_EXTRA. A slow ship looks less far,
+    so it can still creep through a tight spot (e.g. a goal between rocks)."""
+    p = chassis.params
+    if speed is None:
+        speed = p.max_speed
+    if chassis.name == "kinematic":
+        return max(TAU_MIN, speed / p.max_speed + ROCK_EXTRA)
+    return max(TAU_MIN, speed / chassis.brake_accel() + ROCK_EXTRA)
+
+
+def lp_step(
+    mode: str,
+    pos: np.ndarray,
+    vel: np.ndarray,
+    pref: np.ndarray,
+    active: np.ndarray,
+    headings: np.ndarray,
+    radius: float,
+    chassis,
+    rocks: Rocks,
+    dt: float,
+    debug_agent: int | None = None,
+    neighbor_dist: float = 5.0,
+    max_neighbors: int = 10,
+    due: np.ndarray | None = None,
+) -> tuple[np.ndarray, AvoidDebug | None]:
+    """New velocities for the LP-based modes (orca_rocks, avo, nh_orca), for
+    the ships in `due` (default: all); the others keep `pref`."""
+    n = len(pos)
+    out = pref.copy()
+    dbg = None
+    if n == 0:
+        return out, dbg
+    vmax = chassis.params.max_speed
+    car = mode == "nh_orca" and not chassis.holonomic
+    r = radius + (NH_EPS if mode == "nh_orca" else 0.0)
+    tau_r = rock_tau(chassis)
+    delta = max(chassis.params.response, 1e-3)
+    k = np.arange(n)
+    pos = pos + 1e-3 * np.stack([np.cos(k * 2.399963), np.sin(k * 2.399963)], axis=1)
+    d2 = ((pos[None, :, :] - pos[:, None, :]) ** 2).sum(-1)
+    ship = [tuple(map(float, q)) for q in disc_poly(2 * r, 8)]
+    pos_l = pos.tolist()
+    vel_l = vel.tolist()
+    reach = vmax * tau_r + r + 0.5
+    for i in range(n):
+        if not active[i] or (due is not None and not due[i]):
+            continue
+        me = pos[i]
+        mx, my = pos_l[i]
+        vi = vel_l[i]
+        hard: list[Line] = []
+        if car:
+            hard += _nh_lines(float(headings[i]), vmax)
+        reacted = []
+        tau_r = rock_tau(chassis, max(math.hypot(*vi), 0.5 * math.hypot(pref[i, 0], pref[i, 1])))
+        for j in rocks.near(me, reach):
+            outline = rocks.grown(int(j), r)
+            rel = [(x - mx, y - my) for x, y in outline]
+            vr = (float(rocks.vel[j, 0]), float(rocks.vel[j, 1]))
+            w = (vi[0] - vr[0], vi[1] - vr[1])
+            (qx, qy), _, inside = _closest(rel, 0.0, 0.0)
+            if not inside and math.hypot(qx, qy) > (vmax + math.hypot(*vr)) * tau_r:
+                continue  # cannot reach it within tau whatever it does
+            if inside:
+                hard.append(escape_line(rel, vr))
+            else:
+                region = avo_polygon(rel, w, tau_r, delta) if mode == "avo" else vo_polygon(rel, tau_r, vmax)
+                (qx, qy), _, inside = _closest(region, w[0], w[1])
+                if not inside and math.hypot(qx - w[0], qy - w[1]) > vmax * 2.0:
+                    continue  # far from mattering
+                hard.append(line_from_obstacle(region, w, vi, 1.0))
+            if j >= rocks.n_edges:
+                reacted.append(outline)
+        cand = np.nonzero(active & (d2[i] < neighbor_dist * neighbor_dist))[0]
+        cand = cand[cand != i]
+        # Parked ships are left to physics, as in plain ORCA: treating them as
+        # hard obstacles keeps the rest of a group from ever reaching the goal.
+        if len(cand) > max_neighbors:
+            cand = cand[np.argsort(d2[i, cand])[:max_neighbors]]
+        if mode == "avo":
+            soft = []
+            for j in cand:
+                ox, oy = pos_l[j][0] - mx, pos_l[j][1] - my
+                rel = [(x + ox, y + oy) for x, y in ship]
+                vj = vel_l[j]
+                w = (vi[0] - vj[0], vi[1] - vj[1])
+                if _closest(rel, 0.0, 0.0)[2]:
+                    soft.append(escape_line(rel, (0.5 * (vi[0] + vj[0]), 0.5 * (vi[1] + vj[1]))))
+                else:
+                    soft.append(line_from_obstacle(avo_polygon(rel, w, TAU_AGENT, delta), w, vi, 0.5))
+        else:
+            others = [(tuple(pos_l[j]), tuple(vel_l[j]), r) for j in cand]
+            soft = orca_lines((mx, my), (vi[0], vi[1]), others, r, TAU_AGENT, dt)
+        lines = hard + soft
+        p = (float(pref[i, 0]), float(pref[i, 1]))
+        if lines:
+            h = math.sin(i * 12.9898 + me[0] * 78.233 + me[1] * 37.719) * 43758.5453
+            a = (h - math.floor(h)) * 2 * math.pi
+            p = (p[0] + PERTURB * math.cos(a), p[1] + PERTURB * math.sin(a))
+            new = _solve(lines, p, vmax, len(hard))
+        else:
+            new = p
+        out[i] = new
+        if i == debug_agent:
+            dbg = AvoidDebug(i, lines, p, (float(new[0]), float(new[1])), vmax, [int(j) for j in cand], len(hard), mode, [np.array(o) for o in reacted])
+    return out, dbg
+
+
+# ---------------------------------------------------------------- sampled rollouts
+
+
+def _candidates(pref: np.ndarray, vel: np.ndarray) -> np.ndarray:
+    """(n, K, 2) wanted velocities to try for every ship."""
+    speed = np.linalg.norm(pref, axis=1)
+    base = np.arctan2(pref[:, 1], pref[:, 0])
+    cands = []
+    for f in ROLLOUT_SPEEDS:
+        for da in ROLLOUT_ANGLES:
+            a = base + da
+            cands.append(np.stack([np.cos(a), np.sin(a)], axis=1) * (speed * f)[:, None])
+    cands.append(np.zeros_like(pref))  # stop
+    cands.append(vel.copy())  # keep going as now
+    return np.stack(cands, axis=1)
+
+
+def rollout_step(
+    pos: np.ndarray,
+    vel: np.ndarray,
+    pref: np.ndarray,
+    active: np.ndarray,
+    headings: np.ndarray,
+    steers: np.ndarray,
+    radius: float,
+    chassis,
+    rocks: Rocks,
+    debug_agent: int | None = None,
+    neighbor_dist: float = 8.0,
+    previous: np.ndarray | None = None,
+    due: np.ndarray | None = None,
+) -> tuple[np.ndarray, AvoidDebug | None]:
+    """Pick, for every active ship, the wanted velocity whose predicted path
+    (through the chassis model) is clear and makes the most progress."""
+    out = pref.copy()
+    dbg = None
+    want = active & (np.linalg.norm(pref, axis=1) > 1e-3)
+    if due is not None:
+        want &= due
+    idx = np.nonzero(want)[0]
+    if not len(idx):
+        return out, dbg
+    cands = _candidates(pref[idx], vel[idx])  # (m, K, 2)
+    steps = int(round(ROLLOUT_S / ROLLOUT_DT))
+    paths = chassis.rollout_batch(pos[idx], vel[idx], headings[idx], steers[idx], cands, ROLLOUT_S, ROLLOUT_DT)  # (m, K, S, 2)
+    times = (np.arange(steps) + 1) * ROLLOUT_DT
+    radius = float(radius)
+    vmax = chassis.params.max_speed
+    # neighbours keep their current velocity (parked ones stay put)
+    future = pos[:, None, :] + vel[:, None, :] * times[None, :, None] * active[:, None, None]  # (n, S, 2)
+    d2 = ((pos[None, :, :] - pos[:, None, :]) ** 2).sum(-1)
+    for row, i in enumerate(idx):
+        path = paths[row]  # (K, S, 2)
+        clear = np.full(path.shape[:2], np.inf)
+        near = rocks.near(pos[i], vmax * ROLLOUT_S + radius + 0.5)
+        reacted = [np.array(rocks.grown(int(j), radius)) for j in near if j >= rocks.n_edges]
+        if len(near):
+            nrm, off = rocks.planes(near, radius)  # (R, E, 2), (R, E)
+            rel = path[None, :, :, :] - rocks.vel[near][:, None, None, :] * times[None, None, :, None]  # rock frames
+            sd = (np.einsum("rksc,rec->rkse", rel, nrm) - off[:, None, None, :]).max(-1)  # (R, K, S)
+            clear = sd.min(0)
+        # parked ships are left to physics (as in the LP modes), or the rest of a
+        # group could never get close enough to bump them and count as arrived
+        nb = np.nonzero(active & (d2[i] < neighbor_dist * neighbor_dist))[0]
+        nb = nb[nb != i]
+        if len(nb):
+            gap = np.linalg.norm(path[:, :, None, :] - future[nb].transpose(1, 0, 2)[None, :, :, :], axis=-1) - 2 * radius
+            clear = np.minimum(clear, gap.min(-1))
+        hit = clear < 0.0
+        first = np.where(hit.any(1), hit.argmax(1), steps)  # first colliding step
+        wish = pref[i]
+        wn = float(np.hypot(*wish))
+        wdir = wish / wn
+        progress = ((path[:, -1, :] - pos[i]) * wdir).sum(1) / (wn * ROLLOUT_S)  # 1 = full speed straight on
+        stray = np.linalg.norm(cands[row] - wish, axis=1) / max(wn, 1e-6)
+        crowd = (np.clip(MARGIN - clear, 0.0, None) ** 2).mean(1) / (MARGIN * MARGIN)
+        collide = np.where(first < steps, 4.0 + 6.0 * (1.0 - first / steps), 0.0)
+        cost = -progress + 0.15 * stray + 1.5 * crowd + collide
+        if previous is not None:
+            cost += 0.1 * np.linalg.norm(cands[row] - previous[i], axis=1) / max(vmax, 1e-6)
+        best = int(np.argmin(cost))
+        out[i] = cands[row, best]
+        if i == debug_agent:
+            dbg = AvoidDebug(
+                int(i), [], (float(wish[0]), float(wish[1])), (float(out[i, 0]), float(out[i, 1])), vmax,
+                [int(j) for j in nb], 0, "rollout", reacted,
+                [np.vstack([pos[i][None, :], p]) for p in path], [float(c) for c in cost], best, [bool(h) for h in hit.any(1)],
+            )
+    return out, dbg

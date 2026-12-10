@@ -29,6 +29,7 @@ from swarmpathfinding.viz.draw import (
     draw_vision_union,
 )
 from swarmpathfinding.viz.colors import PANE_EDGE
+from swarmpathfinding.sim.avoid import AVOIDANCE
 from swarmpathfinding.viz.menu import AVOID_LABEL, MenuOverlay, planner_label, set_form_values
 from swarmpathfinding.viz.orca_view import draw_orca
 from swarmpathfinding.viz.chassis_view import draw_chassis
@@ -266,8 +267,8 @@ class LiveApp:
             Slider("vision_radius", "Vision radius", 2.0, 16.0, 6.0, section="Swarm"),
             Check("fow", "Fog of war", True, section="Swarm"),
             Check("los", "Vision blocked by walls / rocks", True, section="Swarm"),
-            Cycle("avoidance", "Avoidance", ["none", "orca"], 0, section="Swarm", display=AVOID_LABEL),
-            Check("show_orca", "Show ORCA (focus agent)", True, section="Swarm"),
+            Cycle("avoidance", "Avoidance", list(AVOIDANCE), 0, section="Swarm", display=AVOID_LABEL),
+            Check("show_orca", "Show avoidance (focus agent)", True, section="Swarm"),
             Cycle("chassis", "Physics", list(CHASSIS), 0, section="Swarm", display=CHASSIS_LABEL),
             Check("show_chassis", "Show ship physics (focus)", True, section="Swarm"),
             Check("chassis_all", "... arrows on every ship", False, section="Swarm"),
@@ -342,7 +343,7 @@ class LiveApp:
         self.panel.get("vision_radius").enabled = vals["vision"] != "none"
         forced = any(getattr(_planner_class(p), "forces_avoidance", False) for p in self._pane_planners(vals["planner"]))
         self.panel.get("avoidance").enabled = not forced
-        self.panel.get("show_orca").visible = forced or vals["avoidance"] == "orca"
+        self.panel.get("show_orca").visible = forced or vals["avoidance"] != "none"
         self.panel.get("density").visible = vals["map_kind"] in DENSITY_MAPS
         self.panel.get("chassis").enabled = not grid
         rocks = not grid and vals["map_kind"] == "asteroids"

@@ -7,6 +7,12 @@ ring is the speed limit, the shaded green area is every velocity that is
 allowed (empty when the constraints conflict and ORCA has to compromise), the
 grey arrow is the velocity the agent wants (to its next waypoint) and the green
 one is what ORCA lets it do.
+
+The rock-aware modes (sim/avoid.py) add an orange outline around every rock
+the ship is reacting to (the rock grown by the ship's radius); each such rock
+adds one hard half-plane. In ``rollout`` mode there are no half-planes: the
+view draws the fan of predicted paths instead, blue when clear, red when they
+collide, and the chosen one in green.
 """
 
 from __future__ import annotations
@@ -16,7 +22,7 @@ import math
 import pygame
 
 from swarmpathfinding.core.geom import Vec2
-from swarmpathfinding.viz.colors import ORCA_ALLOWED, ORCA_CHOSEN, ORCA_LINE, ORCA_NEIGHBOR, ORCA_PREF, ORCA_RING
+from swarmpathfinding.viz.colors import AVOID_ROCK, FAN_BEST, FAN_CLEAR, FAN_HIT, ORCA_ALLOWED, ORCA_CHOSEN, ORCA_LINE, ORCA_NEIGHBOR, ORCA_PREF, ORCA_RING
 
 SCALE = 0.5  # world units drawn per (unit/s) of velocity
 
@@ -80,6 +86,14 @@ def draw_orca(surface, camera, sim) -> None:
     agents = sc.agents
     me = agents[dbg.agent]
     origin = me.pos
+    for outline in getattr(dbg, "rocks", None) or []:
+        pts = [camera.local(Vec2(float(x), float(y))) for x, y in outline]
+        if len(pts) >= 3:
+            pygame.draw.polygon(surface, AVOID_ROCK, pts, 1)
+    fan = getattr(dbg, "fan", None)
+    if fan:
+        _draw_fan(surface, camera, dbg)
+        return
 
     def at(vx, vy):
         return camera.local(Vec2(origin.x + vx * SCALE, origin.y + vy * SCALE))
@@ -118,3 +132,16 @@ def draw_orca(surface, camera, sim) -> None:
             pygame.draw.line(surface, ORCA_LINE, at(vx, vy), at(vx + nx * 0.35, vy + ny * 0.35), 1)
     _arrow(surface, c0, at(*dbg.pref), ORCA_PREF)
     _arrow(surface, c0, at(*dbg.new), ORCA_CHOSEN)
+
+
+def _draw_fan(surface, camera, dbg) -> None:
+    order = sorted(range(len(dbg.fan)), key=lambda k: k == dbg.chosen)  # chosen drawn last
+    for k in order:
+        path = dbg.fan[k]
+        if k == dbg.chosen:
+            color, width = FAN_BEST, 3
+        else:
+            color, width = (FAN_HIT if dbg.hit[k] else FAN_CLEAR), 1
+        pts = [camera.local(Vec2(float(x), float(y))) for x, y in path]
+        if len(pts) >= 2:
+            pygame.draw.lines(surface, color, False, pts, width)

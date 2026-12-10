@@ -53,6 +53,10 @@ ORCA_PREF = (200, 200, 210)
 ORCA_CHOSEN = (90, 220, 130)
 ORCA_NEIGHBOR = (255, 190, 80)
 ORCA_ALLOWED = (90, 220, 130, 60)
+AVOID_ROCK = (255, 150, 90)  # outline of a rock (grown by the ship radius) the focus ship reacts to
+FAN_CLEAR = (120, 170, 230)  # rollout path that stays clear
+FAN_HIT = (200, 80, 80)  # rollout path that collides
+FAN_BEST = (90, 220, 130)  # the rollout it picked
 
 # Ship physics debug view (chassis)
 CHASSIS_WANT = (200, 200, 210)

@@ -70,7 +70,9 @@ class SimConfig:
     changes: str = "none"
     edit_at: float = 3.0
     # Local collision avoidance between agents, on top of the planner's route:
-    # "none" (agents pass through each other on grids, push on polygons) or "orca".
+    # "none" (agents pass through each other on grids, push on polygons), "orca"
+    # (ships dodge each other), or one of the ship modes in sim/avoid.py that
+    # also dodge rocks: "orca_rocks", "avo", "nh_orca", "rollout".
     avoidance: str = "none"
     # How ships turn a wanted velocity into motion (polygon worlds only):
     # "kinematic" sets the velocity, "omni" thrusts with limited acceleration,
@@ -112,6 +114,8 @@ class SimStats:
     arrived_at: dict[int, float] = field(default_factory=dict)
     # agent-pair seconds spent overlapping (closer than two radii), arrived agents excluded
     overlap_s: float = 0.0
+    # ship-seconds spent touching a rock (polygon worlds), arrived ships excluded
+    rock_contact_s: float = 0.0
     orders: int = 0  # goal changes from order churn
 
 
@@ -138,7 +142,12 @@ class Simulation:
         self.dirty: list[int] = []
         self.plan_ms = 0.0
         self.record_focus_trace = False
-        self.orca_debug = None  # OrcaDebug for the focus agent, when avoidance runs
+        self.orca_debug = None  # OrcaDebug / AvoidDebug for the focus agent, when avoidance runs
+        self.avoid_prev: dict[int, tuple[float, float]] = {}  # rollout: last chosen wish per ship
+        self.avoid_ms = 0.0  # total time spent in rock-aware avoidance
+        self.avoid_frame = 0
+        self.avoid_dbg = None
+        self._rocks = None
         self.chassis: Chassis = make_chassis("kinematic")
         self.chassis_state: dict[int, dict] = {}
         self.chassis_debug: dict[int, ChassisDebug] = {}
@@ -189,6 +198,11 @@ class Simulation:
         self.chassis_state = {a.id: {} for a in self.scenario.agents}
         self.chassis_debug = {}
         self.stuck_s = {}
+        self.avoid_prev = {}
+        self.avoid_ms = 0.0
+        self.avoid_frame = 0
+        self.avoid_dbg = None
+        self._rocks = None
         self.next_check = {}
         self.next_vision = 0.0
         self.routes = {}
@@ -489,6 +503,7 @@ class Simulation:
         for agent in sc.agents:
             self.stats.travelled[agent.id] = self.stats.travelled.get(agent.id, 0.0) + agent.pos.dist(before[agent.id])
         self._count_overlaps(dt)
+        self._count_rock_contacts(dt)
         if (
             self.config.changes == "slow_edit"
             and sc.pending_edit is not None
@@ -558,7 +573,8 @@ class Simulation:
         agents = sc.agents
         pref = np.zeros((len(agents), 2))
         has_target = [False] * len(agents)
-        avoid = self.avoidance == "orca" and len(agents) > 1
+        mode = self.avoidance
+        avoid = mode != "none" and (len(agents) > 1 or mode != "orca")
         parked = [a for a in agents if self.arrived(a)] if avoid else []
         chassis = self.chassis
         physical = chassis.name != "kinematic"
@@ -624,14 +640,22 @@ class Simulation:
         vel = pref
         self.orca_debug = None
         if avoid:
-            from swarmpathfinding.sim.orca import orca_step
-
             pos = np.array([(a.pos.x, a.pos.y) for a in agents])
             cur = np.array([(a.vel.x, a.vel.y) for a in agents])
             active = np.array([not self.arrived(a) for a in agents])
             fid = self.focus_id()
             focus_k = next((k for k, a in enumerate(agents) if a.id == fid), 0)
-            vel, self.orca_debug = orca_step(pos, cur, pref, active, agents[0].radius, AGENT_SPEED, dt, debug_agent=focus_k)
+            if mode == "orca":
+                from swarmpathfinding.sim.orca import orca_step
+
+                vel, self.orca_debug = orca_step(pos, cur, pref, active, agents[0].radius, AGENT_SPEED, dt, debug_agent=focus_k)
+            else:
+                vel, self.orca_debug = self._avoid_ships(mode, pos, cur, pref, active, focus_k, dt)
+        blocked: set[int] = set()
+        if avoid and mode != "orca" and self._rocks is not None and physical:
+            for k, agent in enumerate(agents):
+                if len(self._rocks.near(np.array([agent.pos.x, agent.pos.y]), agent.radius + 0.6)):
+                    blocked.add(k)
         if physical:
             self.chassis_debug = {}
         for k, agent in enumerate(agents):
@@ -640,7 +664,10 @@ class Simulation:
                 if physical:
                     state = self.chassis_state.setdefault(agent.id, {})
                     self.chassis_debug[agent.id] = chassis.control(agent.body, agent.heading, state, (vx, vy), dt)
-                    self._watch_stuck(agent, has_target[k], vx, vy, dt)
+                    wx, wy = vx, vy
+                    if k in blocked:
+                        wx, wy = float(pref[k, 0]), float(pref[k, 1])  # held still by a rock VO: judge by the route's wish
+                    self._watch_stuck(agent, has_target[k], wx, wy, dt)
                 else:
                     agent.body.velocity = (vx, vy)
                 continue
@@ -657,9 +684,52 @@ class Simulation:
             agent.pos = moved
             agent.vel = (moved - before) * (1.0 / max(dt, 1e-6))
 
+    def _avoid_ships(self, mode, pos, cur, pref, active, focus_k, dt):
+        """Rock-aware avoidance (sim/avoid.py). Rocks come from the shared belief."""
+        from swarmpathfinding.sim import avoid as av
+
+        sc = self.scenario
+        agents = sc.agents
+        chassis = self.chassis
+        t0 = time.perf_counter()
+        world = sc.world
+        if isinstance(world, ContinuousWorld):
+            rocks = av.Rocks.from_belief(sc.belief, self.now, (world.width, world.height))
+        else:
+            rocks = av.Rocks.from_belief_empty()
+        self._rocks = rocks
+        heads = np.array([float(a.body.angle) if (a.body is not None and not chassis.holonomic) else a.heading for a in agents])
+        radius = agents[0].radius
+        # Staggered: each ship re-runs its avoidance every AVOID_EVERY frames and
+        # holds its last answer in between (a chassis reacts over ~0.25 s anyway).
+        self.avoid_frame += 1
+        due = np.array([(self.avoid_frame + k) % av.AVOID_EVERY == 0 or a.id not in self.avoid_prev for k, a in enumerate(agents)])
+        if mode == "rollout":
+            steers = np.array([self.chassis_state.get(a.id, {}).get("steer", 0.0) for a in agents])
+            prev = np.array([self.avoid_prev.get(a.id, (0.0, 0.0)) for a in agents])
+            vel, dbg = av.rollout_step(pos, cur, pref, active, heads, steers, radius, chassis, rocks, debug_agent=focus_k, previous=prev, due=due)
+        else:
+            vel, dbg = av.lp_step(mode, pos, cur, pref, active, heads, radius, chassis, rocks, dt, debug_agent=focus_k, due=due)
+        for k, a in enumerate(agents):
+            if not active[k]:
+                self.avoid_prev.pop(a.id, None)
+            elif due[k]:
+                self.avoid_prev[a.id] = (float(vel[k, 0]), float(vel[k, 1]))
+            elif float(pref[k, 0]) == 0.0 and float(pref[k, 1]) == 0.0:
+                vel[k] = (0.0, 0.0)
+            else:
+                vel[k] = self.avoid_prev[a.id]
+        if dbg is None and self.avoid_dbg is not None and self.avoid_dbg.agent == focus_k:
+            dbg = self.avoid_dbg  # focus ship was not due this frame: show its last answer
+        self.avoid_dbg = dbg
+        self.avoid_ms += (time.perf_counter() - t0) * 1000.0
+        return vel, dbg
+
     def _watch_stuck(self, agent, has_target: bool, vx: float, vy: float, dt: float) -> None:
         """A ship that wants to move but has barely moved for STUCK_S seconds
-        (pressed against a rock it was pushed onto) replans from where it is."""
+        (pressed against a rock it was pushed onto) replans from where it is.
+        "Wants" is the route's wish before avoidance: avoidance that holds a
+        ship still in front of a rock is exactly the case to catch."""
         if has_target and vx * vx + vy * vy > 1.0 and agent.vel.length_sq() < 0.09:
             t = self.stuck_s.get(agent.id, 0.0) + dt
             if t >= STUCK_S:
@@ -707,6 +777,19 @@ class Simulation:
         lim = (2 * live[0].radius * 0.95) ** 2
         pairs = int(np.count_nonzero(np.triu(d2 < lim, 1)))
         self.stats.overlap_s += pairs * dt
+
+    def _count_rock_contacts(self, dt: float) -> None:
+        sc = self.scenario
+        world = sc.world
+        if not isinstance(world, ContinuousWorld) or not world.obstacles:
+            return
+        live = [a for a in sc.agents if not self.arrived(a)]
+        if not live:
+            return
+        rocks = shapely.multipolygons([o.polygon for o in world.obstacles])
+        pts = shapely.points([(a.pos.x, a.pos.y) for a in live])
+        d = shapely.distance(pts, rocks)
+        self.stats.rock_contact_s += int(np.count_nonzero(d < live[0].radius + 0.02)) * dt
 
     def _grid_move(self, world: GridWorld, pos: Vec2, step: Vec2) -> Vec2:
         """Move on the true grid; a wall stops the agent (and is felt, i.e. remembered)."""

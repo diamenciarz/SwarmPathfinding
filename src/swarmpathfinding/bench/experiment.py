@@ -158,7 +158,7 @@ class Trial:
     skipped: bool = False
 
 
-AVOIDANCE = ("none", "orca")
+from swarmpathfinding.sim.avoid import AVOIDANCE  # noqa: E402
 
 
 def variant_label(planner: str, avoidance: str) -> str:

@@ -127,6 +127,28 @@ Velocity-space methods assume you can point your velocity anywhere next step; a 
 - **Comparison: NH-ORCA** (Alonso-Mora et al. 2010). Runs ORCA on a holonomic "virtual" agent and inflates the radius by the car's provable tracking error. Reciprocal and cheap, but conservative in tight packs.
 - **Reference: GRCA** (Bareiss & van den Berg 2015) generalises reciprocal avoidance to any linear(ised) dynamics, including car-like. Heavier; read for ideas, not a first implementation.
 
+### What the lab measured (step 6)
+
+The lab now has all four as `Avoidance` options (`sim/avoid.py`): `orca_rocks`, `avo`, `nh_orca` and `rollout`, next to plain `orca` (ships only). Rocks come from the fleet's belief and the map edges count as walls. Each ship re-runs its avoidance every third frame (10 Hz), staggered. The CBF filter is not built yet.
+
+First single runs: 40 ships, 4 groups, `gap_graph`, fog with cone vision, seeds 2 and 3. "Rock" is ship-seconds touching a rock, and "done" is how many ships arrived within 90 s.
+
+| avoidance | omni: time, rock | car: time, rock |
+|---|---|---|
+| `orca` (ships only) | 29 s / 30 s, rock 35 / 50 | 65 s / 50 s, rock 224 / 200 |
+| `orca_rocks` | 19 and 32 of 40 done, rock 39 / 98 | 68 s / 33 of 40, rock 179 / 269 |
+| `avo` | 33 s / 81 s, rock 4 / 69 | not meant for cars |
+| `nh_orca` | 31 s / 32 of 40, rock 0.2 / 13 | 15 and 32 of 40, rock 313 / 274 |
+| `rollout` | **27 s / 47 s, rock 1 / 3** | **67 s** / 26 of 40, **rock 45 / 57** |
+
+What it says so far:
+
+- **Rollouts are the best all-rounder.** Omni ships touch rocks 15-35x less than with ship-only ORCA at a similar arrival time. Cars touch rocks about 4x less. It is the only mode that knows the car's real turning circle. Cost: about 1 ms per ship per update in Python (15 ms per frame for 40 ships at 10 Hz), against about 0.7 ms for `orca_rocks`.
+- **The LP modes keep ships off rocks but stall crowds.** A hard rock line plus a crowd of ship lines often leaves no room near a goal tucked between rocks, so ships wait outside instead of being shoved in by the physics as with plain ORCA. Unfinished runs are mostly ships idling 1-3 units from a crowded goal.
+- **AVO beats a plain VO for omni ships**, as the paper predicts: fewer rock touches than `orca_rocks`, because it starts turning earlier.
+- **NH-ORCA's fan is too narrow for these cars** (turning radius about 1.2) between rocks: cars stop facing a rock and have to back out.
+- These are single runs and the swings between seeds are large. Step 7 repeats them over many seeds with proper metrics before anything is concluded.
+
 ## 6. L4: chassis controllers
 
 Today the lab **sets body velocity directly** (`Simulation._move_agents`). Both chassis must instead apply forces, so that inertia and handling are real:
