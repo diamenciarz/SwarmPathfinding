@@ -5,6 +5,7 @@ from swarmpathfinding.planners import gap_graph as _gap_graph
 from swarmpathfinding.planners import incremental as _incremental
 from swarmpathfinding.planners import none as _none
 from swarmpathfinding.planners import orca as _orca
+from swarmpathfinding.planners import reactive as _reactive
 from swarmpathfinding.planners import sampling as _sampling
 from swarmpathfinding.planners import straight_line as _straight_line
 from swarmpathfinding.planners import visibility as _visibility
@@ -17,6 +18,7 @@ __all__ = [
     "_incremental",
     "_none",
     "_orca",
+    "_reactive",
     "_sampling",
     "_straight_line",
     "_visibility",
