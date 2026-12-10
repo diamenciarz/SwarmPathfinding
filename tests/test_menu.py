@@ -156,7 +156,7 @@ def test_planners_filter_designed_for():
     tab.filter.index = tab.filter.options.index("grid")
     assert {"a_star", "dijkstra", "greedy_best_first", "weighted_a_star"} <= set(tab.planners())
     tab.filter.index = tab.filter.options.index("movers")
-    assert tab.planners() == []
+    assert tab.planners() == ["gap_graph"]  # the only planner built for drifting obstacles
     app.draw()
 
 

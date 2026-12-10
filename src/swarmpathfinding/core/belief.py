@@ -20,8 +20,8 @@ DRIFT_BUMP = 1.5
 # A drifting rock out of sight is coasted along its last velocity, but the
 # longer ago it was seen, the less that guess is worth: planners grow it by
 # GHOST_GROWTH units per second of age, up to GHOST_MAX_GROWTH.
-GHOST_GROWTH = 0.15
-GHOST_MAX_GROWTH = 4.0
+GHOST_GROWTH = 0.1
+GHOST_MAX_GROWTH = 2.0
 
 UNKNOWN = np.int8(-1)
 FREE = np.int8(0)

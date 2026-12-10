@@ -43,3 +43,5 @@ class Budget:
     # Which agent this plan is for, so incremental planners can keep one search
     # per agent between calls. None = no identity (one-off plans).
     agent_id: object = None
+    # Simulation time of the plan, so planners can coast remembered movers.
+    now: float = 0.0
