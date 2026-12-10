@@ -40,15 +40,56 @@ class GridVisionCache:
         return visible
 
 
-def vision_union(agents: list[Agent]):
-    polys = [
-        agent.vision.footprint_polygon(agent.pos, agent.heading)
-        for agent in agents
-        if getattr(agent.vision, "radius", 0.0) > 0
-    ]
-    if not polys:
+def vision_union(agents: list[Agent], blockers: list | None = None):
+    """Union of every agent's vision shape. With `blockers` (convex shapely
+    polygons), each shape first loses the shadows those polygons cast, so a
+    rock hides whatever is behind it. Vectorised: all shadows of all agents
+    are built in one shapely call."""
+    seeing = [a for a in agents if getattr(a.vision, "radius", 0.0) > 0]
+    if not seeing:
         return None
-    return unary_union(polys)
+    feet = [a.vision.footprint_polygon(a.pos, a.heading) for a in seeing]
+    if blockers:
+        feet = clip_by_shadows(seeing, feet, blockers)
+    feet = [f for f in feet if not f.is_empty]
+    return shapely.union_all(feet) if feet else None
+
+
+def shadow_points(origin: np.ndarray, corners: np.ndarray, reach: float) -> np.ndarray:
+    """Corners of a convex polygon plus their projections away from the eye.
+    Their convex hull is what the polygon hides: itself and everything behind
+    it, out past `reach` (far enough that the hull's outer edge clears the
+    vision arc even for a rock right in front of the eye)."""
+    d = corners - origin
+    n = np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-9)
+    return np.vstack([corners, origin + d / n * (10.0 * reach)])
+
+
+def clip_by_shadows(agents: list[Agent], feet: list, blockers: list) -> list:
+    tree = shapely.STRtree(blockers)
+    fi, bi = tree.query(feet, predicate="intersects")
+    if len(fi) == 0:
+        return feet
+    corners = [np.asarray(blockers[b].exterior.coords)[:-1] for b in range(len(blockers))]
+    eyes = np.array([(a.pos.x, a.pos.y) for a in agents])
+    pts, idx, owner = [], [], []
+    for k, (f, b) in enumerate(zip(fi.tolist(), bi.tolist())):
+        if shapely.distance(blockers[b], shapely.Point(eyes[f])) < 1e-6:
+            continue  # pressed against (or inside) it: it hides nothing sensible
+        sp = shadow_points(eyes[f], corners[b], agents[f].vision.radius)
+        pts.append(sp)
+        idx.append(np.full(len(sp), len(owner)))
+        owner.append(f)
+    if not owner:
+        return feet
+    hulls = shapely.convex_hull(shapely.multipoints(np.vstack(pts), indices=np.concatenate(idx)))
+    per: dict[int, list] = {}
+    for f, h in zip(owner, hulls):
+        per.setdefault(f, []).append(h)
+    out = list(feet)
+    for f, hs in per.items():
+        out[f] = shapely.difference(out[f], shapely.union_all(hs))
+    return out
 
 
 def raster_visible(union, width: int, height: int, cell_size: float = 1.0) -> np.ndarray:

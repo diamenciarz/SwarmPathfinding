@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import numpy as np
+import shapely
 from shapely.geometry import Point, Polygon, box
 
 from swarmpathfinding.core.belief import BeliefMap, ObstacleRecord
@@ -42,7 +43,8 @@ WAYPOINT_EPS = 0.2
 ARRIVE_EPS = 0.5
 PLAN_BUDGET_MS = 8.0  # replanning time per step; the rest waits for the next step
 STUCK_S = 1.0  # a ship pinned this long replans from where it is
-RETRY_S = 0.5  # how often an agent without a path tries again
+RETRY_S = 0.5
+VISION_EVERY_S = 0.1  # polygon worlds under fog: how often the swarm looks around  # how often an agent without a path tries again
 CHANGES = ("none", "slow_edit")
 
 
@@ -141,6 +143,7 @@ class Simulation:
         self.chassis_debug: dict[int, ChassisDebug] = {}
         self.stuck_s: dict[int, float] = {}
         self.next_check: dict[int, float] = {}
+        self.next_vision = 0.0
         self.focus_group = 0  # the group the debug views follow (Tab in the lab)
         self.churn_rng = random.Random(0)
         self.next_churn = math.inf
@@ -184,6 +187,7 @@ class Simulation:
         self.chassis_debug = {}
         self.stuck_s = {}
         self.next_check = {}
+        self.next_vision = 0.0
         if self.focus_group not in {a.group for a in self.scenario.agents}:
             self.focus_group = 0
         self.churn_rng = random.Random(f"churn:{c.seed}")
@@ -276,14 +280,25 @@ class Simulation:
 
     # ------------------------------------------------------------------ fog / belief
 
-    def reveal(self) -> None:
-        """Update the shared last-seen map from what the swarm can see now."""
+    def reveal(self, periodic: bool = False) -> None:
+        """Update the shared last-seen map from what the swarm can see now.
+
+        `periodic` (the per-step call): in polygon worlds under fog the swarm
+        looks around every VISION_EVERY_S only, because clipping every vision
+        shape by the rocks' shadows is the costly part of a step."""
         sc = self.scenario
         assert sc is not None
         c = self.config
         world = sc.world
+        if periodic and isinstance(world, ContinuousWorld) and c.fow:
+            if self.now + 1e-9 < self.next_vision:
+                return
+            self.next_vision = self.now + VISION_EVERY_S
         agents = sc.agents
-        self.union = vision_union(agents) if c.vision != "none" else None
+        blockers = None
+        if isinstance(world, ContinuousWorld) and c.los:
+            blockers = [obs.polygon for obs in world.obstacles]  # rocks hide what is behind them
+        self.union = vision_union(agents, blockers) if c.vision != "none" else None
         if isinstance(world, GridWorld):
             if not c.fow:
                 if world.generation != self.truth_gen:
@@ -314,7 +329,8 @@ class Simulation:
         seen: set[str] = set()
         if union is not None and not union.is_empty:
             for obs in world.obstacles:
-                if union.intersects(obs.polygon):
+                # 0.05: with shadows the visible area only touches a rock's front face
+                if shapely.dwithin(union, obs.polygon, 0.05):
                     seen.add(obs.id)
                     belief.observe_obstacle(_record(obs, self.now))
             # A remembered obstacle whose ghost sits in plain view but is not
@@ -467,7 +483,7 @@ class Simulation:
         if self.now >= self.next_churn:
             self.next_churn += float(self.config.churn_s)
             self.churn_order()
-        self.reveal()
+        self.reveal(periodic=True)
         self._check_paths()
         self._plan_dirty(None if sync_plans else PLAN_BUDGET_MS)
         for agent in sc.agents:
