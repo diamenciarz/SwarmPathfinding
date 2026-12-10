@@ -34,6 +34,9 @@ class LabSettings:
     moving_frac: float = 0.5
     churn_s: float = 0.0
     check_every_s: float = 0.0
+    avoid_hz: float = 10.0
+    rollout_dirs: int = 9
+    rollout_s: float = 1.5
 
     @classmethod
     def from_spec(cls, spec: ScenarioSpec, planner: str = "weighted_a_star") -> LabSettings:
@@ -147,6 +150,9 @@ def parse_lab_args(argv: list[str] | None = None) -> LabSettings:
     parser.add_argument("--moving-frac", dest="moving_frac", type=float, default=None)
     parser.add_argument("--churn", dest="churn_s", type=float, default=None, help="re-order a group every N s")
     parser.add_argument("--check-every", dest="check_every_s", type=float, default=None, help="route re-check interval (s)")
+    parser.add_argument("--avoid-hz", dest="avoid_hz", type=float, default=None, help="rock-aware avoidance updates per ship per second")
+    parser.add_argument("--rollout-dirs", dest="rollout_dirs", type=int, default=None, help="rollout avoidance: directions tried")
+    parser.add_argument("--rollout-s", dest="rollout_s", type=float, default=None, help="rollout avoidance: seconds simulated ahead")
     parser.add_argument(
         "--show-search", dest="show_search", action=argparse.BooleanOptionalAction, default=None
     )
@@ -188,6 +194,9 @@ def parse_lab_args(argv: list[str] | None = None) -> LabSettings:
         "moving_frac",
         "churn_s",
         "check_every_s",
+        "avoid_hz",
+        "rollout_dirs",
+        "rollout_s",
     ):
         value = getattr(args, name)
         if value is not None and value != "":
@@ -221,7 +230,7 @@ def apply_settings(panel: SidePanel, settings: LabSettings) -> None:
         _set_cycle(panel, "avoidance", settings.avoidance)
     if any(w.key == "chassis" for w in panel.widgets):
         _set_cycle(panel, "chassis", settings.chassis)
-    for key in ("groups", "asteroid_speed", "moving_frac", "churn_s", "check_every_s"):
+    for key in ("groups", "asteroid_speed", "moving_frac", "churn_s", "check_every_s", "avoid_hz", "rollout_dirs", "rollout_s"):
         if any(w.key == key for w in panel.widgets):
             _set_slider(panel, key, getattr(settings, key))
 

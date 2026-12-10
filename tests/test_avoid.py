@@ -203,3 +203,61 @@ def test_csv_header_has_every_metric():
     from swarmpathfinding.bench.experiment import run_trial
 
     assert set(run_trial(cfg, time_limit=2.0)) <= set(_EMPTY_METRICS)
+
+
+def test_rollout_angles_scale_with_dirs():
+    assert av.rollout_angles(9) == av.ROLLOUT_ANGLES
+    five = av.rollout_angles(5)
+    assert len(five) == 5 and five[0] == 0.0 and max(five) == pytest.approx(av.ROLLOUT_FAN)
+    assert len(av.rollout_angles(4)) == 4  # even: adds "turn round"
+
+
+def test_cost_knobs_reach_the_rollouts():
+    cfg = SimConfig(world_kind="continuous", map_kind="asteroids", n_agents=6, seed=2, planner="direct",
+                    chassis="omni", avoidance="rollout", rollout_dirs=5, rollout_s=0.8, avoid_hz=5.0)
+    sim = Simulation(cfg)
+    sim.run(max_time=2.0)
+    dbg = sim.orca_debug
+    assert dbg is not None and len(dbg.fan) == 2 * 5 + 2
+    assert len(dbg.fan[0]) == 1 + 8  # start + 0.8 s / 0.1 s
+
+
+def test_car_three_point_turn_backs_up():
+    import pymunk
+
+    from swarmpathfinding.physics.chassis import CarChassis, ChassisParams
+
+    for allow in (True, False):
+        space = pymunk.Space()
+        body = pymunk.Body(1.0, pymunk.moment_for_circle(1.0, 0, 0.35))
+        space.add(body, pymunk.Circle(body, 0.35))
+        car = CarChassis(ChassisParams(allow_reverse=allow))
+        state: dict = {}
+        xs = []
+        for _ in range(20):
+            car.control(body, body.angle, state, (-3.0, 0.3), 1 / 30)  # wish straight behind
+            space.step(1 / 30)
+            xs.append(body.position.x)
+        if allow:
+            assert state.get("gear") == -1 and xs[-1] < -0.05  # backing towards the wish
+        else:
+            assert xs[-1] > -0.05
+
+
+def test_car_rollouts_offer_reverse():
+    rocks = _rocks((_square(2.2, 0.0, 1.2), (0.0, 0.0)))  # wall right in front of the nose
+    out, dbg = av.rollout_step(np.zeros((1, 2)), np.zeros((1, 2)), np.array([[4.0, 0.0]]), np.array([True]),
+                               np.zeros(1), np.zeros(1), 0.35, make_chassis("car"), rocks, debug_agent=0,
+                               gears=np.ones(1), rev_ts=np.zeros(1))
+    assert len(dbg.fan) == 2 * 9 + 2 + 3
+
+
+def test_gap_table_survives_rebuilds():
+    cfg = SimConfig(world_kind="continuous", map_kind="asteroids", n_agents=12, groups=2, seed=2,
+                    planner="gap_graph", chassis="omni", avoidance="orca", check_every_s=1.0, fow=True)
+    sim = Simulation(cfg)
+    sim.run(max_time=15.0)
+    tables = sim.scenario.belief.derived.get("gap_tables")
+    assert tables and all(isinstance(k, tuple) for t in tables.values() for k in t)
+    pl = sim.planner
+    assert pl.table_hits / max(1, pl.table_hits + pl.table_misses) > 0.3

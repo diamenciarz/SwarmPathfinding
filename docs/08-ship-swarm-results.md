@@ -92,8 +92,8 @@ All of these columns are also in the CSVs and on the lab's Results tab. When a b
    - `direct`: zero.
 
    The gap graph's p95 is still high, because a full graph rebuild lands on one frame.
-4. **The shared next-gap table hardly gets used: only 8-15% hits.** Groups rarely share gaps on these maps and goals move with the re-orders. Sharing will not pay off unless it is keyed more coarsely.
-5. **Cars are the hard case.** At best, about three quarters of the cars arrive within 90 s, and `nh_orca` is the worst avoidance for them. The cars' trouble is turning near rocks, not planning: their stuck share is usually several times the omni ships' for the same pair (for example 12% against 2% for `gap_graph+rollout`).
+4. **The shared next-gap table hardly gets used: only 8-15% hits.** Groups rarely share gaps on these maps and goals move with the re-orders. Sharing will not pay off unless it is keyed more coarsely. *Update: the real cause was that the table was thrown away on every graph rebuild. It now reaches about 70-80% (see Follow-ups).*
+5. **Cars are the hard case.** At best, about three quarters of the cars arrive within 90 s, and `nh_orca` is the worst avoidance for them. The cars' trouble is turning near rocks, not planning: their stuck share is usually several times the omni ships' for the same pair (for example 12% against 2% for `gap_graph+rollout`). *Update: most of this came from re-orders arriving faster than cars can cross the map. See Follow-ups.*
 6. **The VO-based modes (`orca_rocks`, `avo`, `nh_orca`) keep ships off rocks but stall crowds near goals tucked between rocks.** That is visible as a lower "arrived" share than `orca` for the same planner.
 
 ## What to look at next
@@ -105,3 +105,81 @@ All of these columns are also in the CSVs and on the lab's Results tab. When a b
 - Gap graph:
   - Spread its rebuild over frames to cut the p95.
   - A coarser sharing key, so the next-gap table is actually reused.
+
+## Follow-ups (same day)
+
+### Avoidance cost: ORCA against rollouts
+
+These are per-frame avoidance times on the asteroid map, with omni ships, `gap_graph`, 20 s runs, averaged over 2 seeds. Two runs went in parallel, so the absolute numbers are a little high. The ratios hold.
+
+| ships | avoidance | ms/frame | p95 | rock hits/ship-min |
+|---|---|---|---|---|
+| 40 | `orca` (ships only) | 0.8 | 1.6 | 10.3 |
+| 40 | `orca_rocks` | 12.8 | 17.4 | 0.9 |
+| 40 | `rollout` (9 directions, 1.5 s, 10 Hz) | 19.2 | 27.7 | 0.6 |
+| 40 | `rollout`, 5 directions | 17.0 | 23.8 | 0.5 |
+| 40 | `rollout`, 15 directions | 22.3 | 29.8 | 1.1 |
+| 40 | `rollout`, 5 Hz | 12.8 | 17.8 | 0.9 |
+| 40 | `rollout`, 20 Hz | 22.1 | 29.3 | 0.6 |
+| 40 | `rollout`, 0.8 s look-ahead | 12.0 | 15.8 | 1.3 |
+| 100 | `orca` | 3.5 | 5.5 | 9.1 |
+| 100 | `orca_rocks` | 21.6 | 26.9 | 2.1 |
+| 100 | `rollout` | 37.4 | 50.8 | 1.0 |
+| 100 | `rollout`, 5 directions, 5 Hz | 21.6 | 30.4 | 0.7 |
+
+- Plain ORCA between ships is about 10-20x cheaper than rollouts. It is also tunable: neighbour count, horizon and update rate. It is already cheap because it only solves a tiny linear program per ship.
+- Most of the rollout cost is per ship, not per direction: going from 5 to 15 directions costs about 30% more. The update rate and the look-ahead are the knobs that matter. Halving the update rate to 5 Hz halved the cost with no measurable loss in these runs.
+- These knobs are now in the lab: *Avoidance updates / s*, *Rollout directions* and *Rollout look-ahead* (side panel and lab menu), and `--avoid-hz`, `--rollout-dirs` and `--rollout-s` on the command line.
+- The timings are Python. A compiled game version would be far cheaper, but the ratios should hold.
+
+### Where the gap graph's slow frames came from
+
+Every slow frame (58 of the 60 frames at or above p95) was a frame where the graph was rebuilt from scratch:
+- A rebuild costs about 15-20 ms.
+- The first searches on the fresh graph then re-measure up to a few hundred gaps, which costs another 10-35 ms.
+
+In fog, the fleet's map changes about 9-11 times a second, because a drifting rock seen slightly off its predicted track counts as a change. Each change threw the graph away, and **the shared next-gap table went with it**. That is why reuse was so low.
+
+Fixes:
+- The graph is now rebuilt only when a rock is discovered or forgotten, or every 0.5 s for drift.
+- The next-gap table is keyed by the two rocks a gap lies between, so it survives rebuilds.
+
+40 omni ships, seed 2, 40 s:
+
+| | before | after |
+|---|---|---|
+| plan ms/frame | 7.4 | 2.7 |
+| plan p95 | 29 | 17 |
+| rebuilds | 305 | 137 |
+| table reuse | 15% | 69% |
+
+The remaining p95 frames are still rebuilds, triggered by newly discovered rocks. Spreading a rebuild over several frames is the next step if that matters.
+
+The gap-graph view now draws the shared table for the focus ship's goal: magenta dots on solved gaps, with lines to the gap each one leads to. Its top line shows the gap count, whether this route reused the table, and the fleet's reuse rate.
+
+### Cars: the "hard case" was mostly the re-orders
+
+In the quick run, a group was often re-ordered every 3-5 s, and crossing a 96-unit map takes a car 15-25 s. So many cars never reached any goal before the next order. "Arrived" only counts the last order, so those runs looked like failures.
+
+- Two new metrics count every order: *trips/ship-min* (arrivals per ship-minute) and *trip s* (mean time from an order to arriving).
+- Cars can now **reverse**:
+  - A wish more than about 115° off the nose, at low speed, makes the car back up at full lock until it is within about 50° of the wish, then it drives on. That is a three-point turn.
+  - Rollouts also try 3 back-up candidates.
+  - It is on by default. The side panel has a *Cars can reverse* switch.
+
+6 car fields, 16-24 cars, 2-4 groups, **no re-orders**:
+
+| pair | reverse | arrived | makespan s | trip s | stuck | rock hits/ship-min |
+|---|---|---|---|---|---|---|
+| `direct+rollout` | off | 98% | 54.7 | 16.0 | 9.9% | 2.93 |
+| `direct+rollout` | **on** | 99% | **36.8** | **14.8** | **4.8%** | **1.87** |
+| `gap_graph+rollout` | off | 100% | 53.2 | 24.2 | 13.2% | 2.40 |
+| `gap_graph+rollout` | **on** | 98% | 56.2 | 22.2 | 9.6% | 1.65 |
+| `gap_graph+orca` | off | 99% | 59.2 | 23.3 | 10.7% | 11.23 |
+| `gap_graph+orca` | on | 98% | 63.0 | 24.1 | 9.5% | 13.28 |
+| `direct+orca` | off | 86% | 90 | 30.9 | 24.1% | 18.58 |
+| `direct+orca` | on | 89% | 90 | 32.3 | 22.8% | 18.78 |
+
+- Without re-orders, 86-100% of cars arrive. Cars are slower and get stuck more than omni ships, but they are not failing.
+- Reversing helps where the avoidance can choose it. With rollouts, stuck time falls by a quarter to a half, and rock hits by about a third. With ORCA it changes little, because ORCA never asks to back up.
+- A new question: the gap graph's trips are about 50% longer than `direct`'s (22 s against 15 s) on these sparse fields. Its routes detour through wide gaps, and the cost it adds for narrow gaps may be too high. Worth a look in the lab.

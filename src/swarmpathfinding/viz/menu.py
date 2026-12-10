@@ -93,6 +93,9 @@ FORM_KEYS = (
     "moving_frac",
     "churn_s",
     "check_every_s",
+    "avoid_hz",
+    "rollout_dirs",
+    "rollout_s",
 )
 
 ApplyFn = Callable[[dict], None]
@@ -211,6 +214,9 @@ class ScenarioTab:
             Slider("groups", "Groups", 1, 6, 1, integer=True, section="Swarm"),
             Slider("check_every_s", "Route check every (s)", 0.0, 3.0, 0.0, section="Swarm"),
             Cycle("avoidance", "Avoidance", list(AVOIDANCE), 0, section="Swarm", display=AVOID_LABEL),
+            Slider("avoid_hz", "Avoidance updates / s", 2, 30, 10, integer=True, section="Swarm"),
+            Slider("rollout_dirs", "Rollout directions", 3, 21, 9, integer=True, section="Swarm"),
+            Slider("rollout_s", "Rollout look-ahead (s)", 0.5, 3.0, 1.5, section="Swarm"),
             Cycle("chassis", "Physics", list(CHASSIS), 0, section="Swarm", display=CHASSIS_LABEL),
         ]
         self.form.set_on_change(self._on_change)
@@ -279,6 +285,10 @@ class ScenarioTab:
         self.form.get("asteroid_speed").visible = rocks
         self.form.get("moving_frac").visible = rocks
         self.form.get("starts").enabled = int(vals["groups"]) <= 1
+        ships = vals["world_kind"] != "grid"
+        self.form.get("avoid_hz").visible = ships and vals["avoidance"] not in ("none", "orca")
+        self.form.get("rollout_dirs").visible = ships and vals["avoidance"] == "rollout"
+        self.form.get("rollout_s").visible = ships and vals["avoidance"] == "rollout"
         if not compatibility(self.planner, self.traits()).runnable:
             runnable = [p for p in list_planners() if compatibility(p, self.traits()).runnable]
             if runnable:

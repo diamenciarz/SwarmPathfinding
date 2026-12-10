@@ -26,7 +26,7 @@ from swarmpathfinding.core.plan_grid import plan_grid
 from swarmpathfinding.core.registry import create_planner, ensure_builtin_planners
 from swarmpathfinding.core.results import Budget, PathResult
 from swarmpathfinding.generators.scenarios import Scenario, apply_pending_edit, make_scenario
-from swarmpathfinding.physics.chassis import Chassis, ChassisDebug, make_chassis
+from swarmpathfinding.physics.chassis import Chassis, ChassisDebug, ChassisParams, make_chassis
 from swarmpathfinding.physics.bodies import (
     add_obstacle_body,
     attach_pymunk,
@@ -91,6 +91,14 @@ class SimConfig:
     # staggered across ships). 0 = every step. Busy maps with many drifting
     # rocks need a few tenths of a second or more, or the swarm replans non-stop.
     check_every_s: float = 0.0
+    # Rock-aware avoidance cost knobs (sim/avoid.py): how often each ship re-runs
+    # it (staggered), and for "rollout" how many directions it tries and how far
+    # ahead it simulates. Cost grows roughly with hz * dirs * rollout_s.
+    avoid_hz: float = 10.0
+    rollout_dirs: int = 9
+    rollout_s: float = 1.5
+    # Cars may back up (three-point turns, and reverse candidates in rollouts).
+    car_reverse: bool = True
 
     def with_(self, **kwargs: Any) -> SimConfig:
         return replace(self, **kwargs)
@@ -124,6 +132,9 @@ class SimStats:
     stuck_s: float = 0.0  # ship-seconds wanting to move but standing still
     frame_plan_ms: list[float] = field(default_factory=list)  # planning time of every frame
     frame_avoid_ms: list[float] = field(default_factory=list)  # avoidance time of every frame
+    # one "trip" per ship per order: from the order (or the start) to arriving
+    order_at: dict[int, float] = field(default_factory=dict)
+    trips: list[float] = field(default_factory=list)
 
 
 class Simulation:
@@ -203,7 +214,7 @@ class Simulation:
                 if c.chassis != "kinematic":
                     agent.shape.friction = 0.0  # hulls slide along rocks instead of sticking
         kind = c.chassis if isinstance(self.scenario.world, ContinuousWorld) else "kinematic"
-        self.chassis = make_chassis(kind)
+        self.chassis = make_chassis(kind, ChassisParams(allow_reverse=bool(c.car_reverse)))
         self.chassis_state = {a.id: {} for a in self.scenario.agents}
         self.chassis_debug = {}
         self.stuck_s = {}
@@ -532,6 +543,7 @@ class Simulation:
         for agent in sc.agents:
             if agent.id not in self.stats.arrived_at and self.arrived(agent):
                 self.stats.arrived_at[agent.id] = self.now
+                self.stats.trips.append(self.now - self.stats.order_at.get(agent.id, 0.0))
         self.stats.frame_plan_ms.append(self.stats.plan_ms - plan0)
         self.stats.frame_avoid_ms.append(self.avoid_ms - avoid0)
 
@@ -560,6 +572,7 @@ class Simulation:
                 continue
             agent.goal = goal
             self.stats.arrived_at.pop(agent.id, None)
+            self.stats.order_at[agent.id] = self.now
             self.results.pop(agent.id, None)
             self.waypoints[agent.id] = []
             self.routes.pop(agent.id, None)
@@ -663,7 +676,9 @@ class Simulation:
             if mode == "orca":
                 from swarmpathfinding.sim.orca import orca_step
 
+                t0 = time.perf_counter()
                 vel, self.orca_debug = orca_step(pos, cur, pref, active, agents[0].radius, AGENT_SPEED, dt, debug_agent=focus_k)
+                self.avoid_ms += (time.perf_counter() - t0) * 1000.0
             else:
                 vel, self.orca_debug = self._avoid_ships(mode, pos, cur, pref, active, focus_k, dt)
         blocked: set[int] = set()
@@ -715,14 +730,20 @@ class Simulation:
         self._rocks = rocks
         heads = np.array([float(a.body.angle) if (a.body is not None and not chassis.holonomic) else a.heading for a in agents])
         radius = agents[0].radius
-        # Staggered: each ship re-runs its avoidance every AVOID_EVERY frames and
+        # Staggered: each ship re-runs its avoidance avoid_hz times a second and
         # holds its last answer in between (a chassis reacts over ~0.25 s anyway).
         self.avoid_frame += 1
-        due = np.array([(self.avoid_frame + k) % av.AVOID_EVERY == 0 or a.id not in self.avoid_prev for k, a in enumerate(agents)])
+        every = max(1, int(round(1.0 / (max(float(self.config.avoid_hz), 0.1) * max(dt, 1e-6)))))
+        due = np.array([(self.avoid_frame + k) % every == 0 or a.id not in self.avoid_prev for k, a in enumerate(agents)])
         if mode == "rollout":
-            steers = np.array([self.chassis_state.get(a.id, {}).get("steer", 0.0) for a in agents])
+            states = [self.chassis_state.get(a.id, {}) for a in agents]
+            steers = np.array([st.get("steer", 0.0) for st in states])
+            gears = np.array([st.get("gear", 1) for st in states], dtype=float)
+            rev_ts = np.array([st.get("rev_t", 0.0) for st in states])
             prev = np.array([self.avoid_prev.get(a.id, (0.0, 0.0)) for a in agents])
-            vel, dbg = av.rollout_step(pos, cur, pref, active, heads, steers, radius, chassis, rocks, debug_agent=focus_k, previous=prev, due=due)
+            vel, dbg = av.rollout_step(pos, cur, pref, active, heads, steers, radius, chassis, rocks, debug_agent=focus_k, previous=prev, due=due,
+                                       dirs=int(self.config.rollout_dirs), horizon=float(self.config.rollout_s),
+                                       gears=gears, rev_ts=rev_ts)
         else:
             vel, dbg = av.lp_step(mode, pos, cur, pref, active, heads, radius, chassis, rocks, dt, debug_agent=focus_k, due=due)
         for k, a in enumerate(agents):
