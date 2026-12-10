@@ -37,6 +37,23 @@ Papers and notes cited in the algorithm READMEs and in [01-sota-overview.md](01-
 - van den Berg, J., Lin, M., & Manocha, D. (2008). Reciprocal velocity obstacles. *ICRA*. (RVO)
 - van den Berg, J., Guy, S. J., Lin, M., & Manocha, D. (2011). Reciprocal n-body collision avoidance. *ISRR*. (ORCA)
 
+## Ship swarms (see 07-ship-swarm-architecture.md)
+
+- Demyen, D., & Buro, M. (2006). Efficient triangulation-based pathfinding. *AAAI*. (TA\*, TRA\*)
+- Cui, M., Harabor, D., & Grastien, A. (2017). Compromise-free pathfinding on a navigation mesh. *IJCAI*. (Polyanya)
+- Björnsson, Y., Bulitko, V., & Sturtevant, N. (2009). TBA\*: Time-bounded A\*. *IJCAI*.
+- Yakovlev, K., & Andreychuk, A. (2017). Any-angle pathfinding for multiple agents based on SIPP algorithm. *ICAPS*. (AA-SIPP)
+- Karamouzas, I., Geraerts, R., & Overmars, M. (2009). Indicative routes for path planning and crowd simulation. *FDG*.
+- Fiorini, P., & Shiller, Z. (1998). Motion planning in dynamic environments using velocity obstacles. *IJRR*.
+- van den Berg, J., Snape, J., Guy, S. J., & Manocha, D. (2011). Reciprocal collision avoidance with acceleration-velocity obstacles. *ICRA*. (AVO)
+- Alonso-Mora, J., Breitenmoser, A., Rufli, M., Beardsley, P., & Siegwart, R. (2010). Optimal reciprocal collision avoidance for multiple non-holonomic robots. *DARS*. (NH-ORCA)
+- Bareiss, D., & van den Berg, J. (2015). Generalized reciprocal collision avoidance. *IJRR* 34(12). (GRCA)
+- Wang, L., Ames, A. D., & Egerstedt, M. (2017). Safety barrier certificates for collisions-free multirobot systems. *IEEE Trans. Robotics*. (CBF)
+- Fox, D., Burgard, W., & Thrun, S. (1997). The dynamic window approach to collision avoidance. *IEEE Robotics & Automation Magazine*. (DWA)
+- Fray, A. (2015). Context steering: Behavior-driven steering at the macro scale. In *Game AI Pro 2*, ch. 18.
+- Reynolds, C. W. (1999). Steering behaviors for autonomous characters. *GDC*.
+- Coulter, R. C. (1992). Implementation of the pure pursuit path tracking algorithm. CMU-RI-TR-92-01.
+
 ## Fog of war / unknown terrain / stigmergy
 
 - Lumelsky, V. J., & Stepanov, A. A. (1987). Path-planning strategies for a point mobile automaton moving amidst unknown obstacles of arbitrary shape. *Algorithmica*. (Bug)
