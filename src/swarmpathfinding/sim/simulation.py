@@ -34,6 +34,7 @@ from swarmpathfinding.physics.bodies import (
     remove_obstacle_body,
     sync_mover_bodies,
 )
+from swarmpathfinding.sim.portal import PortalRoute, slot_fraction
 from swarmpathfinding.sim.visibility import GridVisionCache, raster_visible, vision_union
 from swarmpathfinding.worlds.continuous import ContinuousWorld, PolygonObstacle
 from swarmpathfinding.worlds.grid import GridWorld
@@ -144,6 +145,8 @@ class Simulation:
         self.stuck_s: dict[int, float] = {}
         self.next_check: dict[int, float] = {}
         self.next_vision = 0.0
+        self.routes: dict[int, PortalRoute] = {}  # portal steering, for planners that return gaps
+        self.slots: dict[int, float] = {}  # each ship's place across a gap
         self.focus_group = 0  # the group the debug views follow (Tab in the lab)
         self.churn_rng = random.Random(0)
         self.next_churn = math.inf
@@ -188,6 +191,12 @@ class Simulation:
         self.stuck_s = {}
         self.next_check = {}
         self.next_vision = 0.0
+        self.routes = {}
+        ranks: dict[int, int] = {}
+        self.slots = {}
+        for agent in self.scenario.agents:
+            self.slots[agent.id] = slot_fraction(ranks.get(agent.group, 0))
+            ranks[agent.group] = ranks.get(agent.group, 0) + 1
         if self.focus_group not in {a.group for a in self.scenario.agents}:
             self.focus_group = 0
         self.churn_rng = random.Random(f"churn:{c.seed}")
@@ -373,7 +382,7 @@ class Simulation:
             result = None if record or incremental else cache.get(key)
             if result is None:
                 t1 = time.perf_counter()
-                budget = Budget(weight=self.config.w, record_trace=record, agent_id=aid)
+                budget = Budget(weight=self.config.w, record_trace=record, agent_id=aid, now=self.now)
                 result = self.planner.plan(sc.belief, [agent.pos], goal, budget)
                 if not result.runtime_ms:
                     result.runtime_ms = (time.perf_counter() - t1) * 1000.0
@@ -381,7 +390,13 @@ class Simulation:
                 self._count_plan(result)
             self.results[aid] = result
             self.plan_gen[aid] = sc.belief.generation
-            if result.success and len(result.path) >= 2:
+            self.routes.pop(aid, None)
+            if result.success and result.extra.get("portals"):
+                route = PortalRoute(result.extra["portals"], result.extra.get("t_plan", self.now), goal, self.slots.get(aid, 0.5))
+                route.truncated = bool(result.extra.get("truncated"))
+                self.routes[aid] = route
+                self.waypoints[aid] = route.points(self.now)
+            elif result.success and len(result.path) >= 2:
                 self.waypoints[aid] = list(result.path[1:])
             else:
                 self.waypoints[aid] = []
@@ -517,6 +532,7 @@ class Simulation:
             self.stats.arrived_at.pop(agent.id, None)
             self.results.pop(agent.id, None)
             self.waypoints[agent.id] = []
+            self.routes.pop(agent.id, None)
             if agent.id not in self.dirty:
                 self.dirty.append(agent.id)
         sc.goals = tuple(dict.fromkeys(self.goal_for(a) for a in sc.agents))
@@ -555,6 +571,15 @@ class Simulation:
             pass_eps = max(end_eps, 0.9 if not chassis.holonomic else end_eps)
         for k, agent in enumerate(agents):
             wps = self.waypoints.get(agent.id) or []
+            route = self.routes.get(agent.id)
+            if route is not None and wps:
+                # Portal steering: the route knows which gap is next and where this
+                # ship's slot in it is now (the gap drifts with its rocks).
+                left = route.remaining
+                route.advance(agent.pos, self.now, max(pass_eps, 0.6))
+                wps[:] = route.points(self.now, agent.pos)
+                if route.truncated and left and not route.remaining and agent.id not in self.dirty:
+                    self.dirty.append(agent.id)  # past the planned horizon: look further
             while len(wps) > 1 and agent.pos.dist(wps[0]) < pass_eps:
                 wps.pop(0)
             if wps and agent.pos.dist(wps[0]) < end_eps:
