@@ -26,7 +26,7 @@ from shapely.geometry import Polygon, box
 from shapely.ops import unary_union
 
 from swarmpathfinding.core.belief import BLOCKED, BeliefMap
-from swarmpathfinding.core.capabilities import adapted, designed
+from swarmpathfinding.core.capabilities import adapted, cannot, designed
 from swarmpathfinding.core.geom import Vec2
 from swarmpathfinding.core.protocols import BasePathfinder, EmptyDebugLayer
 from swarmpathfinding.core.registry import register
@@ -191,7 +191,7 @@ class VisibilityGraphPlanner(BasePathfinder):
         t0 = time.perf_counter()
         start = starts[0]
         radius = self.agent_radius if belief.kind == "continuous" else 0.0
-        geo = vis_geometry(belief, radius)
+        geo = self._geometry(belief, radius, start)
         s = np.array([start.x, start.y])
         g = np.array([goal.x, goal.y])
         nodes = geo.nodes
@@ -265,6 +265,9 @@ class VisibilityGraphPlanner(BasePathfinder):
             extra=extra,
         )
 
+    def _geometry(self, belief: BeliefMap, radius: float, start: Vec2) -> VisGeometry:
+        return vis_geometry(belief, radius)
+
     @staticmethod
     def _sees(geo: VisGeometry, i: int | None, p: np.ndarray, skip: float) -> np.ndarray:
         """Corners visible from p that a shortest path could use."""
@@ -300,3 +303,46 @@ class VisibilityGraphPlanner(BasePathfinder):
         if closed is not None:
             for x, y in closed:
                 pygame.draw.circle(surface, (240, 200, 90), camera.local(Vec2(float(x), float(y))), 4, 1)
+
+
+HORIZON = 30.0
+
+
+@register("visibility_horizon")
+class HorizonVisibilityPlanner(VisibilityGraphPlanner):
+    """The visibility graph, but blind beyond a horizon: only remembered rocks
+    within HORIZON of the start are obstacles, so the route is exact nearby and
+    a straight line at the goal further out. The fair baseline for the gap
+    graph, which searches the same horizon."""
+
+    name = "visibility_horizon"
+    label = "visibility graph (horizon)"
+    summary = (
+        "Visibility graph over only the rocks within 30 units of the ship; beyond that the goal is assumed to be "
+        "in a straight line. Same horizon as the gap graph, but corner-hugging shortest paths."
+    )
+    capabilities = {
+        **VisibilityGraphPlanner.capabilities,
+        ("world", "grid"): cannot("a horizon over merged grid walls cuts walls in half; use the full graph"),
+        ("knowledge", "fog"): designed("plans only what is near and seen; replans as the ship moves on"),
+    }
+
+    def __init__(self, agent_radius: float = 0.35, horizon: float = HORIZON):
+        super().__init__(agent_radius)
+        self.horizon = horizon
+
+    def _geometry(self, belief: BeliefMap, radius: float, start: Vec2) -> VisGeometry:
+        from shapely.geometry import Point
+
+        polys, w, h = _belief_polygons(belief)
+        eye = Point(start.x, start.y)
+        near = [k for k, p in enumerate(polys) if p.distance(eye) <= self.horizon]
+        key = ("vishorizon", radius, belief.generation, tuple(near))
+        cache = belief.derived.setdefault("vishorizon_cache", {})
+        geo = cache.get(key)
+        if geo is None:
+            if len(cache) > 64:
+                cache.clear()
+            geo = VisGeometry([polys[k] for k in near], w, h, radius)
+            cache[key] = geo
+        return geo

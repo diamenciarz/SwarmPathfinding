@@ -139,14 +139,14 @@ def test_planners_tab_matrix_and_use_button():
     app.draw()
     tab = app.menu.planners
     assert len(tab._cells) == len(tab._rows) * 12
-    row = next(r for r, n in tab._rows if n == "straight_line")
+    row, name = next((r, n) for r, n in tab._rows if n in ("direct", "straight_line"))
     _click(app, row.center)
-    assert tab.selected == "straight_line"
+    assert tab.selected == name
     app.draw()
     seed = app.sim.config.seed
     _click(app, tab._use_rect.center)
     assert not app.menu.is_open
-    assert app.sim.config.planner == "straight_line" and app.sim.config.seed == seed
+    assert app.sim.config.planner == name and app.sim.config.seed == seed
 
 
 def test_planners_filter_designed_for():
@@ -156,7 +156,7 @@ def test_planners_filter_designed_for():
     tab.filter.index = tab.filter.options.index("grid")
     assert {"a_star", "dijkstra", "greedy_best_first", "weighted_a_star"} <= set(tab.planners())
     tab.filter.index = tab.filter.options.index("movers")
-    assert tab.planners() == ["gap_graph"]  # the only planner built for drifting obstacles
+    assert set(tab.planners()) == {"direct", "gap_graph"}  # built for drifting obstacles (direct: nothing to go stale)
     app.draw()
 
 
