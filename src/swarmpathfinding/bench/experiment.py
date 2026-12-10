@@ -17,6 +17,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+import numpy as np
+
 from swarmpathfinding.core.capabilities import compatibility, scenario_traits
 from swarmpathfinding.generators.scenarios import GRID_MAPS, POLY_MAPS, START_LAYOUTS
 from swarmpathfinding.sim.simulation import SimConfig, Simulation
@@ -34,6 +36,15 @@ METRICS: tuple[tuple[str, str, bool], ...] = (
     ("expansions", "expansions", True),
     ("plans", "plans", True),
     ("overlap_s", "overlap s", True),
+    ("rock_hits_pm", "rock hits / ship-min", True),
+    ("ship_hits_pm", "ship hits / ship-min", True),
+    ("stuck_frac", "stuck share", True),
+    ("frame_plan_ms", "plan ms / frame", True),
+    ("frame_plan_p95", "plan ms p95", True),
+    ("frame_avoid_ms", "avoid ms / frame", True),
+    ("frame_avoid_p95", "avoid ms p95", True),
+    ("replans_per_s", "replans / s", True),
+    ("cache_hit", "gap table hits", False),
     ("wall_s", "wall time s", True),
 )
 
@@ -194,6 +205,11 @@ def trial_metrics(sim: Simulation, time_limit: float, wall_s: float) -> dict[str
     n = max(1, len(sc.agents))
     arrivals = [st.arrived_at[a.id] for a in sc.agents if a.id in st.arrived_at]
     success = len(arrivals) == len(sc.agents)
+    ship_min = max(st.active_ship_s / 60.0, 1e-9)
+    fp, fa = st.frame_plan_ms, st.frame_avoid_ms
+    hits = getattr(sim.planner, "table_hits", None)
+    misses = getattr(sim.planner, "table_misses", None)
+    cache_hit = round(hits / (hits + misses), 4) if hits is not None and misses is not None and hits + misses else ""
     return {
         "success": int(success),
         "arrived_frac": round(len(arrivals) / n, 4),
@@ -207,6 +223,16 @@ def trial_metrics(sim: Simulation, time_limit: float, wall_s: float) -> dict[str
         "plan_failures": int(st.plan_failures),
         "plan_ms_after_edit": round(st.plan_ms_after_edit, 3),
         "overlap_s": round(st.overlap_s, 3),
+        "rock_contact_s": round(st.rock_contact_s, 3),
+        "rock_hits_pm": round(st.rock_hits / ship_min, 4),
+        "ship_hits_pm": round(st.ship_hits / ship_min, 4),
+        "stuck_frac": round(st.stuck_s / max(st.active_ship_s, 1e-9), 4),
+        "frame_plan_ms": round(float(np.mean(fp)), 4) if fp else 0.0,
+        "frame_plan_p95": round(float(np.percentile(fp, 95)), 4) if fp else 0.0,
+        "frame_avoid_ms": round(float(np.mean(fa)), 4) if fa else 0.0,
+        "frame_avoid_p95": round(float(np.percentile(fa, 95)), 4) if fa else 0.0,
+        "replans_per_s": round(st.plans / max(sim.now, 1e-9), 3),
+        "cache_hit": cache_hit,
         "orders": int(st.orders),
         "sim_time": round(sim.now, 3),
         "wall_s": round(wall_s, 3),
