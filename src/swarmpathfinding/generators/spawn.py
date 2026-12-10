@@ -59,6 +59,53 @@ def spawn_agents(
     return agents
 
 
+def spawn_groups(
+    n: int,
+    k: int,
+    world: GridWorld | ContinuousWorld,
+    rng: np.random.Generator,
+    vision_kind: str = "circle",
+    vision_radius: float = 6.0,
+    radius: float = 0.35,
+) -> list[Agent]:
+    """`k` clumps of ships from different places, like k player selections.
+
+    There are ceil(k / 2) goals: groups 0 and 1 share goal 0, groups 2 and 3
+    share goal 1, and so on, so some groups go to the same place from
+    different starts (they can share work) and others cross their paths.
+    Every goal is at least a third of the map's diagonal from its groups.
+    """
+    vision = make_vision(vision_kind, radius=vision_radius)
+    k = max(1, min(k, n))
+    size = world.world_size
+    far = 0.33 * (size.x**2 + size.y**2) ** 0.5
+    anchors: list[Vec2] = []
+    for _ in range(k):
+        best = _sample_pos(world, rng, radius)
+        for _ in range(30):  # spread the start clumps out
+            cand = _sample_pos(world, rng, radius)
+            if min((cand.dist(a) for a in anchors), default=1e9) > min((best.dist(a) for a in anchors), default=1e9):
+                best = cand
+        anchors.append(best)
+    goals: list[Vec2] = []
+    for g in range((k + 1) // 2):
+        members = anchors[2 * g : 2 * g + 2]
+        goal = _sample_pos(world, rng, radius)
+        for _ in range(60):
+            if all(goal.dist(a) >= far for a in members):
+                break
+            goal = _sample_pos(world, rng, radius)
+        goals.append(goal)
+    agents: list[Agent] = []
+    for i in range(n):
+        grp = i % k
+        pos = _jitter_free(world, rng, radius, anchors[grp], spread=1.2)
+        agent = Agent(id=i, pos=pos, radius=radius, vision=vision, goal=goals[grp // 2], group=grp)
+        agent.look_at(agent.goal)
+        agents.append(agent)
+    return agents
+
+
 def _sample_pos(world: GridWorld | ContinuousWorld, rng: np.random.Generator, radius: float) -> Vec2:
     if isinstance(world, GridWorld):
         return world.cell_center(world.sample_free(rng, margin=2))

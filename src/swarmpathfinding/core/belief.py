@@ -10,6 +10,13 @@ from swarmpathfinding.core.geom import Cell, Vec2
 if TYPE_CHECKING:
     from swarmpathfinding.worlds.grid import GridWorld
 
+# A moving obstacle seen where its remembered velocity predicts is not news.
+# The map only changes (generation + 1) when it is seen off its predicted track
+# by more than SURPRISE, changes velocity or shape, or has drifted DRIFT_BUMP
+# since the last change (so planners' cached geometry never lags far behind).
+SURPRISE = 0.3
+DRIFT_BUMP = 1.5
+
 UNKNOWN = np.int8(-1)
 FREE = np.int8(0)
 BLOCKED = np.int8(1)
@@ -44,6 +51,8 @@ class BeliefMap:
     freespace_unknown: bool = True
     # Derived data (e.g. planning grids) keyed by generation; see core/plan_grid.py.
     derived: dict = field(default_factory=dict, repr=False, compare=False)
+    # obstacle id -> its position when the map last changed because of it
+    anchors: dict = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def unknown_grid(cls, width: int, height: int) -> BeliefMap:
@@ -134,18 +143,27 @@ class BeliefMap:
 
     def observe_obstacle(self, record: ObstacleRecord) -> bool:
         previous = self.obstacles.get(record.id)
-        changed = (
-            previous is None
-            or previous.position.dist_sq(record.position) > 1e-8
-            or previous.velocity.dist_sq(record.velocity) > 1e-8
-            or previous.vertices != record.vertices
-        )
         self.obstacles[record.id] = record
+        if previous is None:
+            changed = True
+        elif record.velocity.length_sq() == 0.0 and previous.velocity.length_sq() == 0.0:
+            changed = previous.position.dist_sq(record.position) > 1e-8 or previous.vertices != record.vertices
+        else:
+            predicted = previous.ghost_position(record.last_seen_time)
+            anchor = self.anchors.get(record.id, previous.position)
+            changed = (
+                previous.velocity.dist_sq(record.velocity) > 1e-8
+                or predicted.dist(record.position) > SURPRISE
+                or anchor.dist(record.position) > DRIFT_BUMP
+                or not _same_shape(previous, record)
+            )
         if changed:
+            self.anchors[record.id] = record.position
             self.generation += 1
         return changed
 
     def forget_obstacle(self, obstacle_id: str) -> bool:
+        self.anchors.pop(obstacle_id, None)
         if obstacle_id in self.obstacles:
             del self.obstacles[obstacle_id]
             self.generation += 1
@@ -167,3 +185,14 @@ class BeliefMap:
                 )
             )
         return ghosts
+
+
+def _same_shape(a: ObstacleRecord, b: ObstacleRecord, tol: float = 1e-6) -> bool:
+    """Same outline relative to the position (a pure translation is the same shape)."""
+    if len(a.vertices) != len(b.vertices):
+        return False
+    for va, vb in zip(a.vertices, b.vertices):
+        da, db = va - a.position, vb - b.position
+        if abs(da.x - db.x) > tol or abs(da.y - db.y) > tol:
+            return False
+    return True

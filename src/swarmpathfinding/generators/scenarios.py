@@ -21,19 +21,21 @@ from swarmpathfinding.generators.grid_maps import (
 )
 from swarmpathfinding.generators.polygon_maps import (
     dense_clutter,
+    asteroid_field,
     moving_polygons,
     pick_deletable_obstacle,
     random_polygons,
     sparse_giants,
     u_trap,
 )
-from swarmpathfinding.generators.spawn import spawn_agents
+from swarmpathfinding.generators.spawn import spawn_agents, spawn_groups
 from swarmpathfinding.physics.bodies import Agent
 from swarmpathfinding.worlds.continuous import ContinuousWorld
 from swarmpathfinding.worlds.grid import GridWorld
 
 GRID_MAPS = ("empty", "bernoulli", "clustered", "rooms", "maze", "street", "open", "game", "corridor")
-POLY_MAPS = ("polygons", "sparse", "clutter", "utrap", "movers")
+POLY_MAPS = ("polygons", "sparse", "clutter", "utrap", "movers", "asteroids")
+ASTEROID_SIZE = (96, 64)  # the asteroid field is bigger: room for 100 ships in groups
 START_LAYOUTS = ("clump", "scattered", "flanks", "opposite")
 
 
@@ -87,6 +89,9 @@ def make_scenario(
     slow_edit: bool = False,
     shared_belief: bool = True,
     scenario_id: str = "",
+    groups: int = 1,
+    asteroid_speed: float = 1.0,
+    moving_frac: float = 0.5,
 ) -> Scenario:
     rng = np.random.default_rng(seed)
     if clump is not None:
@@ -104,16 +109,20 @@ def make_scenario(
         extra = None
         if start_layout == "opposite":
             extra = world.cell_center(start_cell)
-        agents = spawn_agents(
-            n_agents,
-            world,
-            goal,
-            rng,
-            start_layout=start_layout,
-            vision_kind=vision_kind,
-            vision_radius=vision_radius,
-            extra_goal=extra,
-        )
+        if groups > 1:
+            agents = spawn_groups(n_agents, groups, world, rng, vision_kind=vision_kind, vision_radius=vision_radius)
+            goal = agents[0].goal or goal
+        else:
+            agents = spawn_agents(
+                n_agents,
+                world,
+                goal,
+                rng,
+                start_layout=start_layout,
+                vision_kind=vision_kind,
+                vision_radius=vision_radius,
+                extra_goal=extra,
+            )
         belief = BeliefMap.unknown_grid(world.width, world.height)
         if not fow:
             belief = BeliefMap.from_truth_grid(world)
@@ -142,21 +151,31 @@ def make_scenario(
             world_kind="grid",
         )
 
-    world = _make_poly(map_kind, float(width), float(height), density, rng)
+    if map_kind == "asteroids":
+        width, height = ASTEROID_SIZE
+        world = asteroid_field(
+            float(width), float(height), occupancy=density, moving_frac=moving_frac, max_speed=asteroid_speed, rng=rng
+        )
+    else:
+        world = _make_poly(map_kind, float(width), float(height), density, rng)
     goal = world.sample_free(rng, radius=0.4, margin=2.0)
     extra = None
     if start_layout == "opposite":
         extra = world.sample_free(rng, radius=0.4, margin=2.0)
-    agents = spawn_agents(
-        n_agents,
-        world,
-        goal,
-        rng,
-        start_layout=start_layout,
-        vision_kind=vision_kind,
-        vision_radius=vision_radius,
-        extra_goal=extra,
-    )
+    if groups > 1:
+        agents = spawn_groups(n_agents, groups, world, rng, vision_kind=vision_kind, vision_radius=vision_radius)
+        goal = agents[0].goal or goal
+    else:
+        agents = spawn_agents(
+            n_agents,
+            world,
+            goal,
+            rng,
+            start_layout=start_layout,
+            vision_kind=vision_kind,
+            vision_radius=vision_radius,
+            extra_goal=extra,
+        )
     raster_w, raster_h = int(width), int(height)
     belief = BeliefMap.unknown_grid(raster_w, raster_h)
     belief.kind = "continuous"

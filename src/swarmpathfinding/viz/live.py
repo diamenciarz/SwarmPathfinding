@@ -56,6 +56,7 @@ HELP = [
     ("P", "replay"),
     ("L/R", "replay step"),
     ("C", "1 pane"),
+    ("Tab", "next group"),
 ]
 # Panel keys that only change how the search is drawn.
 VIEW_KEYS = {"heatmap", "show_open", "show_closed", "arrows", "inspector"}
@@ -249,6 +250,10 @@ class LiveApp:
             Slider("density", "Density", 0.02, 0.50, 0.15, section="Scenario"),
             Slider("n_agents", "Agents", 1, 100, 8, integer=True, section="Scenario"),
             Slider("seed", "Seed", 1, 50, 1, integer=True, section="Scenario"),
+            Slider("groups", "Groups", 1, 6, 1, integer=True, section="Scenario"),
+            Slider("asteroid_speed", "Rock speed", 0.0, 4.0, 1.0, section="Scenario"),
+            Slider("moving_frac", "Drifting rocks", 0.0, 1.0, 0.5, section="Scenario"),
+            Slider("churn_s", "Re-order every (s)", 0.0, 20.0, 0.0, section="Scenario"),
             Cycle(
                 "changes",
                 "Changes",
@@ -268,6 +273,7 @@ class LiveApp:
             Check("chassis_all", "... arrows on every ship", False, section="Swarm"),
             Cycle("planner", "Planner", planners, planners.index(default_planner), section="Planner"),
             Slider("w", "Weight w", 1.0, 3.0, 1.0, section="Planner"),
+            Slider("check_every_s", "Route check every (s)", 0.0, 3.0, 0.0, section="Planner"),
             Check("show_search", "Show search", False, section="Planner"),
             Cycle("heatmap", "Heatmap", list(HEATMAPS), 0, section="Search", display={"off": "off", "g": "g (cost so far)", "h": "h (to goal)", "f": "f (priority)"}),
             Check("show_open", "Open set (frontier)", True, section="Search"),
@@ -282,6 +288,8 @@ class LiveApp:
         return panel
 
     def _on_panel_change(self, key: str, final: bool) -> None:
+        if key == "map_kind":
+            _busy_map_defaults(self.panel)
         if key == "world_kind":
             world_kind = self.panel.get("world_kind").value
             maps = self.panel.get("map_kind")
@@ -338,6 +346,10 @@ class LiveApp:
         self.panel.get("show_orca").visible = forced or vals["avoidance"] == "orca"
         self.panel.get("density").visible = vals["map_kind"] in DENSITY_MAPS
         self.panel.get("chassis").enabled = not grid
+        rocks = not grid and vals["map_kind"] == "asteroids"
+        self.panel.get("asteroid_speed").visible = rocks
+        self.panel.get("moving_frac").visible = rocks
+        self.panel.get("starts").enabled = int(vals["groups"]) <= 1
         physical = not grid and vals["chassis"] != "kinematic"
         self.panel.get("show_chassis").visible = physical
         self.panel.get("chassis_all").visible = physical and bool(vals["show_chassis"])
@@ -497,7 +509,10 @@ class LiveApp:
         for sim in self.panes:  # compare panes get the same edit
             if self.place_goal:
                 if button == 1:
-                    sim.set_goal(world_pt, sync=sync)
+                    if len(sim.group_ids()) > 1:
+                        sim.order_goal(sim.focus_group, world_pt)  # only the selected group
+                    else:
+                        sim.set_goal(world_pt, sync=sync)
                 continue
             world = sim.scenario.world
             if isinstance(world, GridWorld):
@@ -561,6 +576,10 @@ class LiveApp:
                 self.set_compare([])
             if event.key == pygame.K_g:
                 self.place_goal = True
+            if event.key == pygame.K_TAB:
+                for sim in self.panes:
+                    groups = sim.group_ids()
+                    sim.focus_group = groups[(groups.index(sim.focus_group) + 1) % len(groups)] if sim.focus_group in groups else groups[0]
             if event.key == pygame.K_m:
                 self.open_menu()
         if event.type == pygame.KEYUP and event.key == pygame.K_g:
@@ -660,7 +679,7 @@ class LiveApp:
             draw_vision_union(surface, camera, sim.union)
         fid = sim.focus_id()
         paths = [[a.pos, *sim.waypoints.get(a.id, [])] for a in sc.agents if a.id != fid]
-        focus_agent = sc.agents[0] if sc.agents else None
+        focus_agent = next((a for a in sc.agents if a.id == fid), None)
         focus_path = [focus_agent.pos, *sim.waypoints.get(fid, [])] if focus_agent else None
         draw_paths(surface, camera, paths, focus_path)
         goals = {(g.x, g.y): g for g in (*(sim.goal_for(a) for a in sc.agents), sc.goal)}
@@ -803,7 +822,16 @@ class LiveApp:
         return 0
 
 
-DENSITY_MAPS = {"bernoulli", "clustered", "open", "polygons", "sparse", "clutter"}
+def _busy_map_defaults(form) -> None:
+    """The asteroid field has dozens of drifting rocks: checking every route
+    every step would replan non-stop, so switch to staggered checks."""
+    vals = form.values()
+    check = form.get("check_every_s")
+    if vals.get("map_kind") == "asteroids" and check.value == 0.0:
+        check.value = 1.0
+
+
+DENSITY_MAPS = {"bernoulli", "clustered", "open", "polygons", "sparse", "clutter", "asteroids"}
 
 
 def _planner_class(name: str):

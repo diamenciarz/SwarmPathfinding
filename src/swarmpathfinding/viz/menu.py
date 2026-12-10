@@ -68,7 +68,7 @@ SHORT = {
     "shared": "1 goal",
     "opposite": "2 groups",
 }
-DENSITY_MAPS = {"bernoulli", "clustered", "open", "polygons", "sparse", "clutter"}
+DENSITY_MAPS = {"bernoulli", "clustered", "open", "polygons", "sparse", "clutter", "asteroids"}
 
 AVOID_LABEL = {"none": "none", "orca": "ORCA (agents dodge)"}
 
@@ -88,6 +88,11 @@ FORM_KEYS = (
     "edit_at",
     "avoidance",
     "chassis",
+    "groups",
+    "asteroid_speed",
+    "moving_frac",
+    "churn_s",
+    "check_every_s",
 )
 
 ApplyFn = Callable[[dict], None]
@@ -200,6 +205,11 @@ class ScenarioTab:
                 display={"none": "none (E = manual)", "slow_edit": "auto edit"},
             ),
             Slider("edit_at", "Edit at (s)", 0.5, 30.0, 3.0, section="Changes"),
+            Slider("asteroid_speed", "Rock speed", 0.0, 4.0, 1.0, section="Changes"),
+            Slider("moving_frac", "Drifting rocks", 0.0, 1.0, 0.5, section="Changes"),
+            Slider("churn_s", "Re-order every (s, 0 = off)", 0.0, 20.0, 0.0, section="Changes"),
+            Slider("groups", "Groups", 1, 6, 1, integer=True, section="Swarm"),
+            Slider("check_every_s", "Route check every (s)", 0.0, 3.0, 0.0, section="Swarm"),
             Cycle("avoidance", "Avoidance", ["none", "orca"], 0, section="Swarm", display=AVOID_LABEL),
             Cycle("chassis", "Physics", list(CHASSIS), 0, section="Swarm", display=CHASSIS_LABEL),
         ]
@@ -244,6 +254,8 @@ class ScenarioTab:
             "changes": rng.choice(list(CHANGES)),
             "edit_at": round(rng.uniform(1.0, 8.0), 1),
             "chassis": rng.choice(list(CHASSIS)),
+            "groups": rng.choice([1, 1, 2, 3, 4]),
+            "churn_s": rng.choice([0.0, 0.0, 6.0]),
         }
         set_form_values(self.form, vals)
         self._sync()
@@ -251,6 +263,10 @@ class ScenarioTab:
     def _on_change(self, key: str, final: bool) -> None:
         if key == "world_kind":
             swap_map_options(self.form)
+        if key == "map_kind":
+            from swarmpathfinding.viz.live import _busy_map_defaults
+
+            _busy_map_defaults(self.form)
         self._sync()
 
     def _sync(self) -> None:
@@ -260,6 +276,10 @@ class ScenarioTab:
         self.form.get("chassis").enabled = vals["world_kind"] != "grid"
         self.form.get("vision_radius").enabled = vals["vision"] != "none"
         self.form.get("edit_at").visible = vals["changes"] == "slow_edit"
+        rocks = vals["world_kind"] != "grid" and vals["map_kind"] == "asteroids"
+        self.form.get("asteroid_speed").visible = rocks
+        self.form.get("moving_frac").visible = rocks
+        self.form.get("starts").enabled = int(vals["groups"]) <= 1
         if not compatibility(self.planner, self.traits()).runnable:
             runnable = [p for p in list_planners() if compatibility(p, self.traits()).runnable]
             if runnable:

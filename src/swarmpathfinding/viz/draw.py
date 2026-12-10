@@ -31,6 +31,7 @@ from swarmpathfinding.viz.colors import (
     VISION,
     VISION_EDGE,
     WALL,
+    GROUP_COLORS,
 )
 from swarmpathfinding.worlds.continuous import ContinuousWorld
 from swarmpathfinding.worlds.grid import GridWorld
@@ -218,12 +219,14 @@ def draw_vision_union(surface: pygame.Surface, camera: Camera, union) -> None:
 
 
 def draw_agents(surface: pygame.Surface, camera: Camera, agents: list[Agent], focus: int | None = None) -> None:
+    grouped = any(a.group for a in agents)
     for agent in agents:
+        fill = GROUP_COLORS[agent.group % len(GROUP_COLORS)] if grouped else AGENT
         center = camera.local(agent.pos)
         r = max(3, int(agent.radius * camera.zoom))
         if focus is not None and agent.id == focus:
             pygame.draw.circle(surface, PATH, center, r + 3, 2)
-        pygame.draw.circle(surface, AGENT, center, r)
+        pygame.draw.circle(surface, fill, center, r)
         pygame.draw.circle(surface, AGENT_OUTLINE, center, r, 1)
         nose = camera.local(
             Vec2(
