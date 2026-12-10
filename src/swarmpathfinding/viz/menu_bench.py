@@ -17,6 +17,7 @@ from swarmpathfinding.core.capabilities import TRAIT_LABELS, TRAITS
 from swarmpathfinding.core.registry import list_planners
 from swarmpathfinding.generators.scenarios import GRID_MAPS, POLY_MAPS, START_LAYOUTS
 from swarmpathfinding.physics.chassis import CHASSIS
+from swarmpathfinding.sim.avoid import AVOID_SHORT, AVOIDANCE
 from swarmpathfinding.viz.colors import (
     ACCENT,
     BUTTON,
@@ -180,7 +181,7 @@ class BenchmarkTab:
             Chips("planners", "Planners", planners, set(defaults), section="Planners", display={p: _label(p) for p in planners}),
             Slider("w", "Weight w (weighted A*)", 1.0, 3.0, 1.0, section="Planners"),
             Slider("check_every_s", "Route check every (s)", 0.0, 3.0, 0.0, section="Planners"),
-            Chips("avoidance", "Avoidance (each planner runs once per pick)", ["none", "orca"], {"none"}, section="Planners", display={"orca": "ORCA"}),
+            Chips("avoidance", "Avoidance (each planner runs once per pick)", list(AVOIDANCE), {"none"}, section="Planners", display=AVOID_SHORT),
         ]
         f.set_on_change(self._on_change)
         self.form = f

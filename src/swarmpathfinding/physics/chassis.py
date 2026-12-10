@@ -26,6 +26,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+import numpy as np
+
 CHASSIS = ("kinematic", "omni", "car")
 CHASSIS_LABEL = {
     "kinematic": "kinematic (sets velocity)",
@@ -73,6 +75,12 @@ def _clamp_len(x: float, y: float, limit: float) -> tuple[float, float]:
     if n > limit > 0.0:
         return x * limit / n, y * limit / n
     return x, y
+
+
+def _clamp_rows(v: np.ndarray, limit: float) -> np.ndarray:
+    """Clamp the length of every 2-vector in v (..., 2) to `limit`."""
+    n = np.linalg.norm(v, axis=-1, keepdims=True)
+    return np.where(n > limit, v * (limit / np.maximum(n, 1e-12)), v)
 
 
 class Chassis:
@@ -129,6 +137,13 @@ class Chassis:
             out.append((x, y))
         return out
 
+    def rollout_batch(self, pos, vel, heading, steer, wanted, horizon: float, dt: float):
+        """Vectorised rollout: ships (n,) each trying K wanted velocities
+        (wanted is (n, K, 2)). Returns positions (n, K, S, 2)."""
+        steps = max(1, int(round(horizon / dt)))
+        t = (np.arange(steps) + 1) * dt
+        return pos[:, None, None, :] + wanted[:, :, None, :] * t[None, None, :, None]
+
 
 class OmniChassis(Chassis):
     name = "omni"
@@ -168,6 +183,21 @@ class OmniChassis(Chassis):
             x += vx * dt
             y += vy * dt
             out.append((x, y))
+        return out
+
+    def rollout_batch(self, pos, vel, heading, steer, wanted, horizon, dt):
+        p = self.params
+        steps = max(1, int(round(horizon / dt)))
+        n, k = wanted.shape[:2]
+        w = _clamp_rows(wanted, p.max_speed)
+        x = np.broadcast_to(pos[:, None, :], (n, k, 2)).copy()
+        v = np.broadcast_to(vel[:, None, :], (n, k, 2)).copy()
+        out = np.empty((n, k, steps, 2))
+        for s in range(steps):
+            a = _clamp_rows((w - v) / p.response, p.max_accel)
+            v += a * dt
+            x += v * dt
+            out[:, :, s] = x
         return out
 
 
@@ -269,6 +299,44 @@ class CarChassis(Chassis):
             x += vx * dt
             y += vy * dt
             out.append((x, y))
+        return out
+
+    def rollout_batch(self, pos, vel, heading, steer, wanted, horizon, dt):
+        """Same model as `control` + `_plan`, for many ships and wishes at once."""
+        p = self.params
+        steps = max(1, int(round(horizon / dt)))
+        n, k = wanted.shape[:2]
+        x = np.broadcast_to(pos[:, None, :], (n, k, 2)).copy()
+        v = np.broadcast_to(vel[:, None, :], (n, k, 2)).copy()
+        th = np.broadcast_to(heading[:, None], (n, k)).copy()
+        st = np.broadcast_to(steer[:, None], (n, k)).copy()
+        want_speed = np.minimum(np.hypot(wanted[..., 0], wanted[..., 1]), p.max_speed)
+        want_ang = np.arctan2(wanted[..., 1], wanted[..., 0])
+        moving = want_speed >= 1e-3
+        out = np.empty((n, k, steps, 2))
+        for s in range(steps):
+            hx, hy = np.cos(th), np.sin(th)
+            fwd = v[..., 0] * hx + v[..., 1] * hy
+            lat = -v[..., 0] * hy + v[..., 1] * hx
+            alpha = (want_ang - th + np.pi) % (2 * np.pi) - np.pi
+            look = np.maximum(1.0, np.abs(fwd) * 0.5)
+            cmd = np.where(moving, np.arctan2(2.0 * p.wheelbase * np.sin(alpha), look), st)
+            target = want_speed * np.maximum(0.0, np.cos(alpha))
+            target = np.where(np.abs(alpha) > 0.5, np.maximum(target, np.minimum(want_speed, p.min_turn_speed)), target)
+            cmd = np.clip(cmd, -p.max_steer, p.max_steer)
+            curv = np.abs(np.tan(cmd)) / p.wheelbase
+            target = np.where(curv > 1e-6, np.minimum(target, np.sqrt(p.grip * 0.9 / np.maximum(curv, 1e-6))), target)
+            target = np.where(moving, target, 0.0)
+            step = p.steer_rate * dt
+            st = st + np.clip(cmd - st, -step, step)
+            err = target - fwd
+            a_fwd = np.where(err >= 0.0, np.minimum(err / p.response, p.max_accel), np.maximum(err / p.response, -p.max_brake))
+            a_lat = np.clip(-lat / dt, -p.grip, p.grip)
+            v[..., 0] += (a_fwd * hx - a_lat * hy) * dt
+            v[..., 1] += (a_fwd * hy + a_lat * hx) * dt
+            th = th + fwd / p.wheelbase * np.tan(st) * dt
+            x += v * dt
+            out[:, :, s] = x
         return out
 
 

@@ -70,7 +70,7 @@ SHORT = {
 }
 DENSITY_MAPS = {"bernoulli", "clustered", "open", "polygons", "sparse", "clutter", "asteroids"}
 
-AVOID_LABEL = {"none": "none", "orca": "ORCA (agents dodge)"}
+from swarmpathfinding.sim.avoid import AVOID_LABEL, AVOIDANCE  # noqa: E402
 
 # Keys of the scenario form, i.e. the SimConfig fields the menu controls.
 FORM_KEYS = (
@@ -210,7 +210,7 @@ class ScenarioTab:
             Slider("churn_s", "Re-order every (s, 0 = off)", 0.0, 20.0, 0.0, section="Changes"),
             Slider("groups", "Groups", 1, 6, 1, integer=True, section="Swarm"),
             Slider("check_every_s", "Route check every (s)", 0.0, 3.0, 0.0, section="Swarm"),
-            Cycle("avoidance", "Avoidance", ["none", "orca"], 0, section="Swarm", display=AVOID_LABEL),
+            Cycle("avoidance", "Avoidance", list(AVOIDANCE), 0, section="Swarm", display=AVOID_LABEL),
             Cycle("chassis", "Physics", list(CHASSIS), 0, section="Swarm", display=CHASSIS_LABEL),
         ]
         self.form.set_on_change(self._on_change)

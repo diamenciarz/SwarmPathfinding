@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 
 from swarmpathfinding.generators.packs import ScenarioSpec
 from swarmpathfinding.physics.chassis import CHASSIS
+from swarmpathfinding.sim.avoid import AVOIDANCE
 from swarmpathfinding.generators.scenarios import GRID_MAPS, POLY_MAPS, START_LAYOUTS
 from swarmpathfinding.viz.panel import SidePanel
 
@@ -139,7 +140,7 @@ def parse_lab_args(argv: list[str] | None = None) -> LabSettings:
     parser.add_argument("--los", dest="los", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--changes", choices=("none", "slow_edit"), default=None)
     parser.add_argument("--edit-at", dest="edit_at", type=float, default=None)
-    parser.add_argument("--avoidance", choices=("none", "orca"), default=None, help="local collision avoidance")
+    parser.add_argument("--avoidance", choices=AVOIDANCE, default=None, help="local collision avoidance")
     parser.add_argument("--chassis", choices=CHASSIS, default=None, help="ship physics (polygon worlds)")
     parser.add_argument("--groups", type=int, default=None, help="ship groups from different starts")
     parser.add_argument("--rock-speed", dest="asteroid_speed", type=float, default=None)
