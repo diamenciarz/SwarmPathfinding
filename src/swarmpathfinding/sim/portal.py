@@ -7,6 +7,12 @@ of the way across the gap, so a group spreads over the gap's width instead
 of queueing on one corner. The gap's ends move with their rocks, so the slot
 point tracks a gap that is drifting.
 
+Where across a gap: first the taut route through all the gaps is found (the
+funnel algorithm), which says where the shortest line crosses each gap. Each
+ship's slot is then spread around that crossing, by at most SPREAD in total,
+and never past the gap's middle 70 %. (Spreading a group over the whole
+width of a 20-unit gap made routes ~1.5x longer than the straight line.)
+
 A gap counts as passed once the ship is on its far side (the side the next
 target is on) and roughly within the gap's span, or close to its slot point.
 """
@@ -18,6 +24,7 @@ import numpy as np
 from swarmpathfinding.core.geom import Vec2
 
 EDGE_MARGIN = 0.15  # slots use the middle 70 % of a gap
+SPREAD = 2.5  # world units: a group fans out over at most this much of a wide gap
 
 
 def slot_fraction(rank: int) -> float:
@@ -26,13 +33,15 @@ def slot_fraction(rank: int) -> float:
 
 
 class PortalRoute:
-    def __init__(self, portals: list, t_plan: float, tail: Vec2, slot: float):
+    def __init__(self, portals: list, t_plan: float, tail: Vec2, slot: float, start: Vec2 | None = None):
         self.portals = [(np.asarray(p, float), np.asarray(q, float), np.asarray(va, float), np.asarray(vb, float)) for p, q, va, vb, *_ in portals]
         self.t_plan = t_plan
         self.tail = np.array([tail.x, tail.y])
         self.slot = slot
         self.k = 0  # next portal to pass
         self.truncated = False  # the plan stopped at its horizon: replan once it is used up
+        self.start = None if start is None else np.array([start.x, start.y], float)
+        self.fracs = self._fractions(t_plan)
 
     @property
     def remaining(self) -> int:
@@ -45,7 +54,24 @@ class PortalRoute:
 
     def slot_point(self, i: int, now: float) -> np.ndarray:
         p, q = self.ends(i, now)
-        return p + (q - p) * self.slot
+        return p + (q - p) * self.fracs[i]
+
+    def _fractions(self, now: float) -> list[float]:
+        """Per gap: how far across it this ship aims (0 at p, 1 at q)."""
+        n = len(self.portals)
+        if n == 0:
+            return []
+        if self.start is None:
+            return [self.slot] * n
+        lo, hi = EDGE_MARGIN, 1.0 - EDGE_MARGIN
+        ends = [self.ends(i, now) for i in range(n)]
+        cross = funnel_fractions(self.start, ends, self.tail, lo, hi)
+        out = []
+        for (p, q), u in zip(ends, cross):
+            w = float(np.linalg.norm(q - p))
+            band = min(hi - lo, SPREAD / max(w, 1e-6))
+            out.append(min(hi, max(lo, u + (self.slot - 0.5) * band)))
+        return out
 
     def points(self, now: float, pos: Vec2 | None = None) -> list[Vec2]:
         """Targets still ahead: slot points, then the tail (goal). With `pos`,
@@ -106,3 +132,81 @@ def _beyond(x: np.ndarray, p: np.ndarray, q: np.ndarray, target: np.ndarray) -> 
     side_x = d[0] * (x[1] - p[1]) - d[1] * (x[0] - p[0])
     side_t = d[0] * (target[1] - p[1]) - d[1] * (target[0] - p[0])
     return side_x * side_t > 0.0
+
+
+def funnel_fractions(start: np.ndarray, ends: list, goal: np.ndarray, lo: float, hi: float) -> list[float]:
+    """Where the shortest path from start to goal through every portal (each
+    narrowed to its [lo, hi] part) crosses each portal, as a fraction along it.
+    The simple stupid funnel algorithm (Mononen), then one intersection per portal."""
+    n = len(ends)
+    if n == 0:
+        return []
+    # orient each portal as (left, right) seen when travelling through it
+    lefts, rights, flip = [], [], []
+    prev = start
+    for i, (p, q) in enumerate(ends):
+        a, b = p + (q - p) * lo, p + (q - p) * hi
+        nxt = (ends[i + 1][0] + ends[i + 1][1]) * 0.5 if i + 1 < n else goal
+        d = nxt - prev
+        mid = (a + b) * 0.5
+        if d[0] * (a[1] - mid[1]) - d[1] * (a[0] - mid[0]) > 0:  # a is on the left
+            lefts.append(a); rights.append(b); flip.append(False)
+        else:
+            lefts.append(b); rights.append(a); flip.append(True)
+        prev = mid
+    lefts.append(goal); rights.append(goal)
+
+    def tri(a, b, c):  # > 0 when c is to the right of a->b (y up: clockwise)
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    path = [start]
+    apex, left, right = start, start, start
+    li = ri = ai = -1
+    i = 0
+    guard = 0
+    while i <= n and guard < 4 * (n + 2):
+        guard += 1
+        pl, pr = lefts[i], rights[i]
+        # right side: tighten if the new right is inside the funnel
+        if tri(apex, right, pr) >= 0.0:  # pr not further right than the current right
+            if np.allclose(apex, right) or tri(apex, left, pr) < 0.0:
+                right, ri = pr, i
+            else:  # crossed over the left: left becomes a corner
+                path.append(left)
+                apex, ai = left, li
+                left, right, li, ri = apex, apex, ai, ai
+                i = ai + 1
+                continue
+        if tri(apex, left, pl) <= 0.0:
+            if np.allclose(apex, left) or tri(apex, right, pl) > 0.0:
+                left, li = pl, i
+            else:
+                path.append(right)
+                apex, ai = right, ri
+                left, right, li, ri = apex, apex, ai, ai
+                i = ai + 1
+                continue
+        i += 1
+    path.append(goal)
+    # where the taut path crosses each portal
+    out = []
+    for k, (p, q) in enumerate(ends):
+        e = q - p
+        best = None
+        for a, b in zip(path, path[1:]):
+            d = b - a
+            den = d[0] * e[1] - d[1] * e[0]
+            if abs(den) < 1e-12:
+                continue
+            w = p - a
+            t = (w[0] * e[1] - w[1] * e[0]) / den
+            u = (w[0] * d[1] - w[1] * d[0]) / den
+            if -1e-6 <= t <= 1 + 1e-6 and lo - 1e-6 <= u <= hi + 1e-6:
+                best = u
+                break
+        if best is None:  # passes through a corner: the nearest path point
+            dist = [float(np.linalg.norm(np.cross(np.append(e, 0), np.append(v - p, 0))[2])) for v in path]
+            v = path[int(np.argmin(dist))]
+            best = float(np.clip(((v - p) @ e) / max(float(e @ e), 1e-12), lo, hi))
+        out.append(min(hi, max(lo, best)))
+    return out

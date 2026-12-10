@@ -183,3 +183,40 @@ In the quick run, a group was often re-ordered every 3-5 s, and crossing a 96-un
 - Without re-orders, 86-100% of cars arrive. Cars are slower and get stuck more than omni ships, but they are not failing.
 - Reversing helps where the avoidance can choose it. With rollouts, stuck time falls by a quarter to a half, and rock hits by about a third. With ORCA it changes little, because ORCA never asks to back up.
 - A new question: the gap graph's trips are about 50% longer than `direct`'s (22 s against 15 s) on these sparse fields. Its routes detour through wide gaps, and the cost it adds for narrow gaps may be too high. Worth a look in the lab.
+
+## Incremental gap graph and traffic-aware gaps
+
+### Rebuild only what changed
+
+A rebuild no longer starts from nothing:
+- Each rock's grown outline is cached. A drifting rock's outline is only moved along its track.
+- A rock's signature is its whole predicted track (where it would be at t = 0, its velocity and its size). Seeing a drifting rock where the fleet expected it is therefore not a change.
+- The new triangulation inherits every measured gap whose two rocks kept their signatures. Its ends move with the rocks. Only gaps that touch a new, lost or surprising rock are measured again.
+
+40 omni ships, seed 2, 40 s: a rebuild went from about 29 ms to about 8 ms, the plan cost per frame from 2.7 ms to 1.6 ms, and the p95 from 17 ms to about 8 ms. About 70% of routes reuse the shared table.
+
+### Narrow gaps cost only when crowded
+
+The fixed penalty for narrow gaps is gone. Instead, the fleet keeps a list of bookings: for each gap, which ships plan to pass it and when.
+- A gap has `width / 1.2` lanes (at least 1).
+- Its extra cost is `1.0 * max(0, queued + 1 - lanes) / lanes`. Here `queued` counts ships due through it in the 4 s **before** this ship, which is the queue it would wait in.
+- One ship alone never pays for a narrow gap. A crowd spreads over the gaps nearby in proportion to their width.
+- The gap-graph view writes "booked / lanes" on every booked gap and draws it orange when it is over capacity.
+
+### Why gap-graph trips were longer than direct
+
+Every single plan was nearly straight: 1.00-1.04 times the straight-line distance, the same as a visibility graph. The ships still flew about 1.25 times that, even with avoidance off. There were four causes:
+1. **Ships pushed each other off gaps in turn.** Traffic first counted ships due both before and after. On each replan, two ships would make each other's gap look full, and the routes flip-flopped. Now only ships ahead count.
+2. **Detours leaked into the shared table.** A route bent by traffic was stored as the way to the goal for everyone. Now only routes that traffic did not change are stored.
+3. **The search measured between gap midpoints.** A long Delaunay edge from a rock to the map border has its midpoint far off the way, so routes went round an opening close by. Now the search measures to the nearest point of each gap's free part.
+4. **No straight-line check.** A ship that had already slipped past a gap through a rock's margin was sent back to the gap. Now a clear straight line within the horizon needs no gaps at all.
+
+Omni, 6 fields of seed 7 (scenarios 0-2, 66 ships), no re-orders, 50 s:
+
+| | arrived | flown / straight | mean trip |
+|---|---|---|---|
+| direct + rollout | 43 | 1.12 | 14.0 s |
+| gap_graph + rollout, no traffic | 47 | 1.21 | 14.3 s |
+| gap_graph + rollout, traffic | **58** | 1.26 | 18.1 s |
+
+Traffic gets about a quarter more ships home in the same time. They fly slightly longer routes, because part of the crowd takes the next gap over. The mean trip is longer partly because the extra arrivals are the slow ones that otherwise would not have arrived at all. At 3.0 per queued ship the penalty over-detoured (47 arrived, 1.42); 1.0 is roughly one ship spacing.
