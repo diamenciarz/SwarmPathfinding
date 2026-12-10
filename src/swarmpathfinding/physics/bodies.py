@@ -22,6 +22,7 @@ class Agent:
     body: pymunk.Body | None = None
     shape: pymunk.Circle | None = None
     goal: Vec2 | None = None
+    group: int = 0  # ships ordered together (same selection, same click)
 
     def sync_from_body(self) -> None:
         if self.body is None:

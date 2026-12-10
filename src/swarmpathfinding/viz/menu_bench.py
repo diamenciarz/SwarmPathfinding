@@ -170,12 +170,16 @@ class BenchmarkTab:
             Chips("changes", "Changes", ["none", "slow_edit"], {"none"}, section="Scenarios", display={"slow_edit": "auto edit"}),
             Chips("vision", "Vision", ["circle", "cone"], {"circle"}, section="Scenarios"),
             Chips("chassis", "Ship physics (polygons)", list(CHASSIS), {"kinematic"}, section="Scenarios"),
+            Range("groups", "Groups", 1, 6, (1, 1), integer=True, section="Scenarios"),
+            Range("asteroid_speed", "Rock speed (asteroids)", 0.0, 4.0, (0.5, 1.5), section="Scenarios"),
+            Range("churn_s", "Re-order every (s, 0 = off)", 0.0, 20.0, (0.0, 0.0), section="Scenarios"),
             Range("density", "Density", 0.02, 0.5, (0.05, 0.30), section="Scenarios"),
             Range("agents", "Agents", 1, 100, (1, 20), integer=True, section="Scenarios"),
             Range("vision_radius", "Vision radius", 2.0, 16.0, (4.0, 10.0), section="Scenarios"),
             Range("edit_at", "Edit at (s)", 0.5, 30.0, (1.0, 6.0), section="Scenarios"),
             Chips("planners", "Planners", planners, set(defaults), section="Planners", display={p: _label(p) for p in planners}),
             Slider("w", "Weight w (weighted A*)", 1.0, 3.0, 1.0, section="Planners"),
+            Slider("check_every_s", "Route check every (s)", 0.0, 3.0, 0.0, section="Planners"),
             Chips("avoidance", "Avoidance (each planner runs once per pick)", ["none", "orca"], {"none"}, section="Planners", display={"orca": "ORCA"}),
         ]
         f.set_on_change(self._on_change)
@@ -212,6 +216,10 @@ class BenchmarkTab:
             w=float(v["w"]),
             avoidance=v["avoidance"],
             chassis=v["chassis"],
+            groups=tuple(int(g) for g in v["groups"]),
+            asteroid_speed=tuple(v["asteroid_speed"]),
+            churn_s=tuple(v["churn_s"]),
+            check_every_s=float(v["check_every_s"]),
             time_limit=float(v["time_limit"]),
         )
 
@@ -223,6 +231,7 @@ class BenchmarkTab:
         self.form.get("grid_maps").visible = "grid" in v["worlds"]
         self.form.get("poly_maps").visible = "continuous" in v["worlds"]
         self.form.get("chassis").visible = "continuous" in v["worlds"]
+        self.form.get("asteroid_speed").visible = "continuous" in v["worlds"] and "asteroids" in v["poly_maps"]
         self.form.get("edit_at").visible = "slow_edit" in v["changes"]
         self.form.get("w").visible = "weighted_a_star" in v["planners"]
 

@@ -62,6 +62,10 @@ class ExperimentSpec:
     avoidance: list[str] = field(default_factory=lambda: ["none"])
     # ship physics, sampled per scenario (only polygon worlds use it)
     chassis: list[str] = field(default_factory=lambda: ["kinematic"])
+    groups: tuple[int, int] = (1, 1)
+    asteroid_speed: tuple[float, float] = (0.5, 1.5)
+    churn_s: tuple[float, float] = (0.0, 0.0)  # 0 = no re-orders
+    check_every_s: float = 0.0  # route re-check interval for every trial (0 = every step)
     time_limit: float = 60.0  # simulated seconds per trial
 
     def as_dict(self) -> dict[str, Any]:
@@ -70,7 +74,7 @@ class ExperimentSpec:
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ExperimentSpec":
         fields = {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
-        for key in ("density", "agents", "vision_radius", "edit_at"):
+        for key in ("density", "agents", "vision_radius", "edit_at", "groups", "asteroid_speed", "churn_s"):
             if key in fields:
                 fields[key] = tuple(fields[key])
         return cls(**fields)
@@ -114,6 +118,10 @@ class ExperimentSpec:
             edit_at=round(rng.uniform(*sorted(self.edit_at)), 2),
             w=self.w,
             chassis=rng.choice(self.chassis or ["kinematic"]) if world == "continuous" else "kinematic",
+            groups=rng.randint(*sorted(int(g) for g in self.groups)),
+            asteroid_speed=round(rng.uniform(*sorted(self.asteroid_speed)), 2),
+            churn_s=round(rng.uniform(*sorted(self.churn_s)), 1),
+            check_every_s=self.check_every_s,
         )
 
     def scenarios(self) -> list[SimConfig]:
@@ -199,6 +207,7 @@ def trial_metrics(sim: Simulation, time_limit: float, wall_s: float) -> dict[str
         "plan_failures": int(st.plan_failures),
         "plan_ms_after_edit": round(st.plan_ms_after_edit, 3),
         "overlap_s": round(st.overlap_s, 3),
+        "orders": int(st.orders),
         "sim_time": round(sim.now, 3),
         "wall_s": round(wall_s, 3),
     }

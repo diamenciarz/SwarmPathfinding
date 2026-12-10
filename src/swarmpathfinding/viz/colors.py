@@ -62,3 +62,13 @@ CHASSIS_BRAKE = (235, 80, 80)
 CHASSIS_ROLLOUT = (180, 230, 255)
 CHASSIS_WHEEL = (240, 240, 120)
 CHASSIS_SLIP = (255, 70, 70)
+
+# Ship groups (player selections), used when a scenario has more than one
+GROUP_COLORS = (
+    (92, 210, 140),
+    (110, 170, 255),
+    (240, 150, 90),
+    (210, 120, 230),
+    (240, 220, 100),
+    (100, 220, 220),
+)

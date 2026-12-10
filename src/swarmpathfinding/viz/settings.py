@@ -28,6 +28,11 @@ class LabSettings:
     show_search: bool = False
     avoidance: str = "none"
     chassis: str = "kinematic"
+    groups: int = 1
+    asteroid_speed: float = 1.0
+    moving_frac: float = 0.5
+    churn_s: float = 0.0
+    check_every_s: float = 0.0
 
     @classmethod
     def from_spec(cls, spec: ScenarioSpec, planner: str = "weighted_a_star") -> LabSettings:
@@ -90,6 +95,20 @@ PRESETS: dict[str, LabSettings] = {
         vision_radius=8.0,
         starts="scattered",
     ),
+    "asteroids": LabSettings(
+        world_kind="continuous",
+        map_kind="asteroids",
+        n_agents=40,
+        groups=4,
+        density=0.08,
+        fow=True,
+        vision="cone",
+        vision_radius=10.0,
+        chassis="omni",
+        avoidance="orca",
+        planner="visibility_graph",
+        check_every_s=1.0,
+    ),
     "sparse_polygons": LabSettings(
         world_kind="continuous",
         map_kind="sparse",
@@ -122,6 +141,11 @@ def parse_lab_args(argv: list[str] | None = None) -> LabSettings:
     parser.add_argument("--edit-at", dest="edit_at", type=float, default=None)
     parser.add_argument("--avoidance", choices=("none", "orca"), default=None, help="local collision avoidance")
     parser.add_argument("--chassis", choices=CHASSIS, default=None, help="ship physics (polygon worlds)")
+    parser.add_argument("--groups", type=int, default=None, help="ship groups from different starts")
+    parser.add_argument("--rock-speed", dest="asteroid_speed", type=float, default=None)
+    parser.add_argument("--moving-frac", dest="moving_frac", type=float, default=None)
+    parser.add_argument("--churn", dest="churn_s", type=float, default=None, help="re-order a group every N s")
+    parser.add_argument("--check-every", dest="check_every_s", type=float, default=None, help="route re-check interval (s)")
     parser.add_argument(
         "--show-search", dest="show_search", action=argparse.BooleanOptionalAction, default=None
     )
@@ -158,6 +182,11 @@ def parse_lab_args(argv: list[str] | None = None) -> LabSettings:
         "show_search",
         "avoidance",
         "chassis",
+        "groups",
+        "asteroid_speed",
+        "moving_frac",
+        "churn_s",
+        "check_every_s",
     ):
         value = getattr(args, name)
         if value is not None and value != "":
@@ -191,6 +220,9 @@ def apply_settings(panel: SidePanel, settings: LabSettings) -> None:
         _set_cycle(panel, "avoidance", settings.avoidance)
     if any(w.key == "chassis" for w in panel.widgets):
         _set_cycle(panel, "chassis", settings.chassis)
+    for key in ("groups", "asteroid_speed", "moving_frac", "churn_s", "check_every_s"):
+        if any(w.key == key for w in panel.widgets):
+            _set_slider(panel, key, getattr(settings, key))
 
 
 def _set_cycle(panel: SidePanel, key: str, value: str) -> None:

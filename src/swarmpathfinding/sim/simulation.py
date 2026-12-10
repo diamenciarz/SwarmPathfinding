@@ -10,6 +10,8 @@ something newly seen are queued, and queued agents replan within a time budget.
 
 from __future__ import annotations
 
+import math
+import random
 import time
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
@@ -71,6 +73,19 @@ class SimConfig:
     # "kinematic" sets the velocity, "omni" thrusts with limited acceleration,
     # "car" steers and accelerates along its heading. See physics/chassis.py.
     chassis: str = "kinematic"
+    # Ships come in this many groups (player selections) from different starts;
+    # pairs of groups share a goal. 1 = the start layout decides.
+    groups: int = 1
+    # Asteroid field ("asteroids" map): fastest drift speed and share of drifting rocks.
+    asteroid_speed: float = 1.0
+    moving_frac: float = 0.5
+    # Order churn: every `churn_s` seconds one group gets a new goal, like a
+    # player changing their mind. 0 = off.
+    churn_s: float = 0.0
+    # How often each ship re-checks its route against the shared map (seconds,
+    # staggered across ships). 0 = every step. Busy maps with many drifting
+    # rocks need a few tenths of a second or more, or the swarm replans non-stop.
+    check_every_s: float = 0.0
 
     def with_(self, **kwargs: Any) -> SimConfig:
         return replace(self, **kwargs)
@@ -94,6 +109,7 @@ class SimStats:
     arrived_at: dict[int, float] = field(default_factory=dict)
     # agent-pair seconds spent overlapping (closer than two radii), arrived agents excluded
     overlap_s: float = 0.0
+    orders: int = 0  # goal changes from order churn
 
 
 class Simulation:
@@ -124,6 +140,10 @@ class Simulation:
         self.chassis_state: dict[int, dict] = {}
         self.chassis_debug: dict[int, ChassisDebug] = {}
         self.stuck_s: dict[int, float] = {}
+        self.next_check: dict[int, float] = {}
+        self.focus_group = 0  # the group the debug views follow (Tab in the lab)
+        self.churn_rng = random.Random(0)
+        self.next_churn = math.inf
         self.stats = SimStats()
         self.rebuild()
 
@@ -144,6 +164,9 @@ class Simulation:
             vision_radius=float(c.vision_radius),
             fow=bool(c.fow),
             slow_edit=True,
+            groups=int(c.groups),
+            asteroid_speed=float(c.asteroid_speed),
+            moving_frac=float(c.moving_frac),
         )
         self.space = None
         self.movers = {}
@@ -160,6 +183,11 @@ class Simulation:
         self.chassis_state = {a.id: {} for a in self.scenario.agents}
         self.chassis_debug = {}
         self.stuck_s = {}
+        self.next_check = {}
+        if self.focus_group not in {a.group for a in self.scenario.agents}:
+            self.focus_group = 0
+        self.churn_rng = random.Random(f"churn:{c.seed}")
+        self.next_churn = float(c.churn_s) if c.churn_s > 0 else math.inf
         self.vision_cache.clear()
         self.visible = None
         self.union = None
@@ -199,7 +227,14 @@ class Simulation:
 
     def focus_id(self) -> int:
         assert self.scenario is not None
+        for agent in self.scenario.agents:
+            if agent.group == self.focus_group:
+                return agent.id
         return self.scenario.agents[0].id if self.scenario.agents else -1
+
+    def group_ids(self) -> list[int]:
+        assert self.scenario is not None
+        return sorted({a.group for a in self.scenario.agents})
 
     def arrived(self, agent) -> bool:
         res = self.results.get(agent.id)
@@ -358,10 +393,19 @@ class Simulation:
         assert sc is not None
         gen = sc.belief.generation
         grid = None
+        every = float(self.config.check_every_s)
         for agent in sc.agents:
             aid = agent.id
             if aid in self.dirty:
                 continue
+            if every > 0.0:
+                due = self.next_check.get(aid)
+                if due is None:  # stagger: ships spread their checks over the interval
+                    due = self.now + every * ((aid * 0.618034) % 1.0)
+                if self.now < due:
+                    self.next_check[aid] = due
+                    continue
+                self.next_check[aid] = self.now + every
             wps = self.waypoints.get(aid)
             if not wps:
                 if self.retry_at.get(aid, 0.0) <= self.now and self.plan_gen.get(aid) != gen:
@@ -420,12 +464,46 @@ class Simulation:
             and self.now >= self.config.edit_at
         ):
             self.apply_pending_edit(sync=sync_plans)
+        if self.now >= self.next_churn:
+            self.next_churn += float(self.config.churn_s)
+            self.churn_order()
         self.reveal()
         self._check_paths()
         self._plan_dirty(None if sync_plans else PLAN_BUDGET_MS)
         for agent in sc.agents:
             if agent.id not in self.stats.arrived_at and self.arrived(agent):
                 self.stats.arrived_at[agent.id] = self.now
+
+    def churn_order(self) -> int:
+        """Give one random group a new goal (a player re-clicking). Returns the group."""
+        sc = self.scenario
+        assert sc is not None
+        groups = sorted({a.group for a in sc.agents})
+        group = self.churn_rng.choice(groups)
+        world = sc.world
+        np_rng = np.random.default_rng(self.churn_rng.randrange(1 << 30))
+        if isinstance(world, GridWorld):
+            goal = world.cell_center(world.sample_free(np_rng, margin=2))
+        else:
+            goal = world.sample_free(np_rng, radius=0.4, margin=2.0)
+        self.order_goal(group, goal)
+        self.stats.orders += 1
+        return group
+
+    def order_goal(self, group: int, goal: Vec2) -> None:
+        """Send one group to `goal`. Its ships replan in the next steps."""
+        sc = self.scenario
+        assert sc is not None
+        for agent in sc.agents:
+            if agent.group != group:
+                continue
+            agent.goal = goal
+            self.stats.arrived_at.pop(agent.id, None)
+            self.results.pop(agent.id, None)
+            self.waypoints[agent.id] = []
+            if agent.id not in self.dirty:
+                self.dirty.append(agent.id)
+        sc.goals = tuple(dict.fromkeys(self.goal_for(a) for a in sc.agents))
 
     def run(self, max_time: float = 60.0, dt: float = 1.0 / 30.0) -> bool:
         """Step headless until every agent arrives or `max_time` passes. Returns success."""
@@ -510,7 +588,9 @@ class Simulation:
             pos = np.array([(a.pos.x, a.pos.y) for a in agents])
             cur = np.array([(a.vel.x, a.vel.y) for a in agents])
             active = np.array([not self.arrived(a) for a in agents])
-            vel, self.orca_debug = orca_step(pos, cur, pref, active, agents[0].radius, AGENT_SPEED, dt, debug_agent=0)
+            fid = self.focus_id()
+            focus_k = next((k for k, a in enumerate(agents) if a.id == fid), 0)
+            vel, self.orca_debug = orca_step(pos, cur, pref, active, agents[0].radius, AGENT_SPEED, dt, debug_agent=focus_k)
         if physical:
             self.chassis_debug = {}
         for k, agent in enumerate(agents):

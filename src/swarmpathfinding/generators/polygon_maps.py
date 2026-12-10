@@ -166,3 +166,51 @@ def _random_convex(rng: np.random.Generator, sides: int, radius: float) -> Polyg
             for a in np.linspace(0.0, 2.0 * math.pi, sides, endpoint=False)
         ]
     )
+
+
+def asteroid_field(
+    width: float = 96.0,
+    height: float = 64.0,
+    occupancy: float = 0.08,
+    moving_frac: float = 0.5,
+    max_speed: float = 1.0,
+    rng: np.random.Generator | None = None,
+    min_gap: float = 1.2,
+    radius_range: tuple[float, float] = (0.8, 4.5),
+) -> ContinuousWorld:
+    """The game's target map: sparse convex asteroids, small and large, some
+    drifting on straight lines at constant speed (bouncing off the map edge).
+
+    Sizes are log-uniform, so there are many pebbles and a few big rocks.
+    Rocks start at least `min_gap` apart, so there is always a gap to try;
+    drifting rocks may later pass through each other (they do not collide).
+    `max_speed` is the fastest drift; each mover gets 30-100 % of it.
+    """
+    rng = rng or np.random.default_rng()
+    world = ContinuousWorld(width=width, height=height, obstacles=[])
+    bounds = box(1.0, 1.0, width - 1.0, height - 1.0)
+    map_area = width * height
+    occupied = 0.0
+    lo, hi = math.log(radius_range[0]), math.log(radius_range[1])
+    attempts = 0
+    while occupied / map_area < occupancy and attempts < 6000:
+        attempts += 1
+        r = math.exp(float(rng.uniform(lo, hi)))
+        poly = _random_convex(rng, sides=int(rng.integers(5, 9)), radius=r)
+        poly = translate(poly, xoff=float(rng.uniform(2, width - 2)), yoff=float(rng.uniform(2, height - 2)))
+        poly = as_valid_polygon(poly)
+        if poly is None or poly.area < 0.3 or not bounds.contains(poly):
+            continue
+        if _overlaps_any(poly.buffer(min_gap), world.obstacles):
+            continue
+        k = len(world.obstacles)
+        vel = Vec2(0.0, 0.0)
+        if max_speed > 0.0 and rng.uniform() < moving_frac:
+            angle = float(rng.uniform(0, 2 * math.pi))
+            speed = max_speed * float(rng.uniform(0.3, 1.0))
+            vel = Vec2(math.cos(angle) * speed, math.sin(angle) * speed)
+        world.obstacles.append(PolygonObstacle(id=f"a{k}", polygon=poly, velocity=vel))
+        occupied += float(poly.area)
+    world.generation = 0
+    world._union = None
+    return world
