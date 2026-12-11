@@ -73,6 +73,7 @@ ROLLOUT_ANGLES = (0.0, 0.35, -0.35, 0.8, -0.8, 1.4, -1.4, 2.2, -2.2)  # radians 
 ROLLOUT_FAN = 2.2  # radians: the widest direction tried, either side of the wish
 ROLLOUT_SPEEDS = (1.0, 0.5)  # fractions of the wished speed
 MARGIN = 0.4  # rollout: clearance below which a path starts to cost
+ROLLOUT_CHUNK = 256  # (ship, rock) pairs per numpy call
 
 
 # ---------------------------------------------------------------- convex geometry
@@ -356,6 +357,30 @@ class Rocks:
             off[k, : len(oo)] = oo
         return nrm, off
 
+    def bounds(self, idx, r: float) -> tuple[np.ndarray, np.ndarray]:
+        """For rocks `idx` grown by r: kappa and h such that every point at
+        distance d from the rock's centre is at least kappa * d - h outside the
+        farthest edge plane (kappa = cos of half the widest turn between edge
+        normals, h = the farthest edge plane from the centre)."""
+        kap, hh = [], []
+        for j in idx:
+            key = (int(j), round(r, 6), "bounds")
+            b = self._grown.get(key)
+            if b is None:
+                nrm, off = self.planes([j], r)
+                nrm, off = nrm[0], off[0]
+                ok = np.isfinite(off)
+                nrm, off = nrm[ok], off[ok]
+                ang = np.arctan2(nrm[:, 1], nrm[:, 0])
+                turn = np.mod(np.roll(ang, -1) - ang, 2 * math.pi)
+                widest = float(turn.max()) if len(turn) else 2 * math.pi
+                kappa = math.cos(widest / 2) if widest < math.pi else 0.0
+                b = (kappa, float((off - nrm @ self.center[int(j)]).max()))
+                self._grown[key] = b
+            kap.append(b[0])
+            hh.append(b[1])
+        return np.array(kap), np.array(hh)
+
     def near(self, p: np.ndarray, dist: float) -> np.ndarray:
         if not len(self.polys):
             return np.zeros(0, dtype=int)
@@ -562,6 +587,16 @@ def _candidates(pref: np.ndarray, vel: np.ndarray, dirs: int = 9) -> np.ndarray:
     return np.stack(cands, axis=1)
 
 
+def _min_into(clear: np.ndarray, rows: np.ndarray, vals: np.ndarray) -> None:
+    """clear[rows[k]] = min(clear[rows[k]], vals[k]) for sorted `rows`
+    (a segmented reduce: much faster than np.minimum.at)."""
+    if not len(rows):
+        return
+    starts = np.flatnonzero(np.r_[True, rows[1:] != rows[:-1]])
+    u = rows[starts]
+    clear[u] = np.minimum(clear[u], np.minimum.reduceat(vals, starts, axis=0))
+
+
 def rollout_step(
     pos: np.ndarray,
     vel: np.ndarray,
@@ -605,44 +640,85 @@ def rollout_step(
     times = (np.arange(steps) + 1) * ROLLOUT_DT
     radius = float(radius)
     vmax = chassis.params.max_speed
-    # neighbours keep their current velocity (parked ones stay put)
+    m, k_n = cands.shape[:2]
+    # All ships at once: every (ship, nearby rock) and (ship, neighbour) pair is
+    # one row of a single numpy call, instead of a Python loop per ship.
+    clear = np.full((m, k_n, steps), np.inf)
+    reach = vmax * horizon + radius + 0.5
+    if len(rocks.polys):
+        gaps = np.linalg.norm(pos[idx][:, None, :] - rocks.center[None, :, :], axis=-1) - rocks.reach[None, :]
+        pair_row, pair_rock = np.nonzero(gaps < reach)  # (ship, nearby rock) pairs, ship-major
+    else:
+        pair_row = pair_rock = np.zeros(0, dtype=int)
+    if len(pair_rock):
+        uniq, inv = np.unique(pair_rock, return_inverse=True)
+        nrm, off = rocks.planes(uniq, radius)  # (U, E, 2), (U, E)
+        # Cheap exact cull: a path point at distance d from a rock's centre is at
+        # least kappa * d - h outside every rock edge plane, so pairs whose whole
+        # fan stays MARGIN clear by that bound cannot change the score.
+        kappa, h = rocks.bounds(uniq, radius)
+        cen = rocks.center[uniq[inv]]
+        vel_p = rocks.vel[uniq[inv]]
+        rel_c = paths[pair_row] - cen[:, None, None, :]
+        rel_c -= vel_p[:, None, None, :] * times[None, None, :, None]
+        x, y = rel_c[..., 0], rel_c[..., 1]
+        lo = np.sqrt((x * x + y * y).min(axis=(1, 2))) * kappa[inv] - h[inv]
+        keep = lo < MARGIN
+        rows_p, inv = pair_row[keep], inv[keep]
+        for a in range(0, len(rows_p), ROLLOUT_CHUNK):  # bounded memory in dense fields
+            r_ = rows_p[a : a + ROLLOUT_CHUNK]
+            u_ = inv[a : a + ROLLOUT_CHUNK]
+            rel = paths[r_] - rocks.vel[uniq[u_]][:, None, None, :] * times[None, None, :, None]  # rock frames
+            # signed distance outside the rock: the largest over its edge planes,
+            # one edge at a time (E is small; this beats einsum and matmul here)
+            rx, ry = rel[..., 0], rel[..., 1]
+            nx, ny, oo = nrm[u_, :, 0], nrm[u_, :, 1], off[u_]
+            sd = rx * nx[:, None, None, 0] + ry * ny[:, None, None, 0] - oo[:, None, None, 0]
+            for e in range(1, nrm.shape[1]):
+                np.maximum(sd, rx * nx[:, None, None, e] + ry * ny[:, None, None, e] - oo[:, None, None, e], out=sd)  # (P, K, S)
+            _min_into(clear, r_, sd)
+    # neighbours keep their current velocity (parked ones stay put). Parked ships
+    # are left to physics (as in the LP modes), or the rest of a group could
+    # never get close enough to bump them and count as arrived.
     future = pos[:, None, :] + vel[:, None, :] * times[None, :, None] * active[:, None, None]  # (n, S, 2)
-    d2 = ((pos[None, :, :] - pos[:, None, :]) ** 2).sum(-1)
-    for row, i in enumerate(idx):
-        path = paths[row]  # (K, S, 2)
-        clear = np.full(path.shape[:2], np.inf)
-        near = rocks.near(pos[i], vmax * horizon + radius + 0.5)
+    d2 = ((pos[idx][:, None, :] - pos[None, :, :]) ** 2).sum(-1)  # (m, n)
+    close = active[None, :] & (d2 < neighbor_dist * neighbor_dist)
+    close[np.arange(m), idx] = False
+    # Exact cull: a neighbour that cannot come within 2r + MARGIN of any point
+    # of this ship's fan during the horizon cannot change its score.
+    ext = np.sqrt(((paths - pos[idx][:, None, None, :]) ** 2).sum(-1).max(axis=(1, 2)))  # (m,) fan reach
+    far = ext[:, None] + np.hypot(vel[:, 0], vel[:, 1])[None, :] * horizon * active[None, :] + 2 * radius + MARGIN
+    close &= d2 < far * far
+    nb_row, nb_j = np.nonzero(close)
+    for a in range(0, len(nb_row), ROLLOUT_CHUNK):
+        r_ = nb_row[a : a + ROLLOUT_CHUNK]
+        dd = paths[r_] - future[nb_j[a : a + ROLLOUT_CHUNK]][:, None, :, :]
+        x, y = dd[..., 0], dd[..., 1]
+        _min_into(clear, r_, np.sqrt(x * x + y * y) - 2 * radius)  # (Q, K, S)
+    hit = clear < 0.0
+    first = np.where(hit.any(2), hit.argmax(2), steps)  # (m, K) first colliding step
+    wish = pref[idx]
+    wn = np.hypot(wish[:, 0], wish[:, 1])
+    wdir = wish / wn[:, None]
+    progress = ((paths[:, :, -1, :] - pos[idx][:, None, :]) * wdir[:, None, :]).sum(-1) / (wn * horizon)[:, None]  # 1 = full speed straight on
+    stray = np.linalg.norm(cands - wish[:, None, :], axis=-1) / np.maximum(wn, 1e-6)[:, None]
+    crowd = (np.clip(MARGIN - clear, 0.0, None) ** 2).mean(-1) / (MARGIN * MARGIN)
+    collide = np.where(first < steps, 4.0 + 6.0 * (1.0 - first / steps), 0.0)
+    cost = -progress + 0.15 * stray + 1.5 * crowd + collide
+    if previous is not None:
+        cost += 0.1 * np.linalg.norm(cands - previous[idx][:, None, :], axis=-1) / max(vmax, 1e-6)
+    best = np.argmin(cost, axis=1)
+    out[idx] = cands[np.arange(m), best]
+    if debug_agent is not None and debug_agent in set(idx.tolist()):
+        row = int(np.nonzero(idx == debug_agent)[0][0])
+        i = int(debug_agent)
+        near = rocks.near(pos[i], reach)
         reacted = [np.array(rocks.grown(int(j), radius)) for j in near if j >= rocks.n_edges]
-        if len(near):
-            nrm, off = rocks.planes(near, radius)  # (R, E, 2), (R, E)
-            rel = path[None, :, :, :] - rocks.vel[near][:, None, None, :] * times[None, None, :, None]  # rock frames
-            sd = (np.einsum("rksc,rec->rkse", rel, nrm) - off[:, None, None, :]).max(-1)  # (R, K, S)
-            clear = sd.min(0)
-        # parked ships are left to physics (as in the LP modes), or the rest of a
-        # group could never get close enough to bump them and count as arrived
-        nb = np.nonzero(active & (d2[i] < neighbor_dist * neighbor_dist))[0]
-        nb = nb[nb != i]
-        if len(nb):
-            gap = np.linalg.norm(path[:, :, None, :] - future[nb].transpose(1, 0, 2)[None, :, :, :], axis=-1) - 2 * radius
-            clear = np.minimum(clear, gap.min(-1))
-        hit = clear < 0.0
-        first = np.where(hit.any(1), hit.argmax(1), steps)  # first colliding step
-        wish = pref[i]
-        wn = float(np.hypot(*wish))
-        wdir = wish / wn
-        progress = ((path[:, -1, :] - pos[i]) * wdir).sum(1) / (wn * horizon)  # 1 = full speed straight on
-        stray = np.linalg.norm(cands[row] - wish, axis=1) / max(wn, 1e-6)
-        crowd = (np.clip(MARGIN - clear, 0.0, None) ** 2).mean(1) / (MARGIN * MARGIN)
-        collide = np.where(first < steps, 4.0 + 6.0 * (1.0 - first / steps), 0.0)
-        cost = -progress + 0.15 * stray + 1.5 * crowd + collide
-        if previous is not None:
-            cost += 0.1 * np.linalg.norm(cands[row] - previous[i], axis=1) / max(vmax, 1e-6)
-        best = int(np.argmin(cost))
-        out[i] = cands[row, best]
-        if i == debug_agent:
-            dbg = AvoidDebug(
-                int(i), [], (float(wish[0]), float(wish[1])), (float(out[i, 0]), float(out[i, 1])), vmax,
-                [int(j) for j in nb], 0, "rollout", reacted,
-                [np.vstack([pos[i][None, :], p]) for p in path], [float(c) for c in cost], best, [bool(h) for h in hit.any(1)],
-            )
+        idx_nb = [j for j in np.nonzero(active & (d2[row] < neighbor_dist * neighbor_dist))[0] if j != i]
+        dbg = AvoidDebug(
+            i, [], (float(wish[row, 0]), float(wish[row, 1])), (float(out[i, 0]), float(out[i, 1])), vmax,
+            [int(j) for j in idx_nb], 0, "rollout", reacted,
+            [np.vstack([pos[i][None, :], p]) for p in paths[row]], [float(c) for c in cost[row]], int(best[row]),
+            [bool(h) for h in hit[row].any(1)],
+        )
     return out, dbg
