@@ -53,7 +53,7 @@ def test_route_passes_through_the_only_gap():
 
 
 def test_closed_gap_is_not_used_and_graph_is_lazy():
-    belief = _belief(_wall_with_gap((9.6, 10.4)))  # narrower than a ship plus clearance
+    belief = _belief(_wall_with_gap((9.67, 10.33)))  # narrower than a ship (0.7)
     graph = GapGraph(belief, 0.35, 0.0)
     assert not any(g.built for g in graph.gaps)  # nothing worked out before a search
     res = GapGraphPlanner(horizon=100.0).plan(belief, [Vec2(5, 3)], Vec2(35, 17), Budget(now=0.0))
@@ -246,3 +246,15 @@ def test_ships_one_behind_another_do_not_wait():
     assert gap_delay([3.0, 3.0], 3.0, 2) > 0.0  # three abreast through two lanes
     assert gap_delay([3.0], 3.0, 2) == 0.0
     assert abs(gap_delay([3.0, 3.0, 3.0], 3.0, 1) - 3 * HEADWAY) < 1e-9
+
+
+def test_tight_gap_is_open_but_costs_extra():
+    # a 0.8 opening (a 0.7 ship fits with 0.05 to spare) and a wide one far round
+    rocks = [(box(19, lo, 21, hi), (0, 0)) for lo, hi in ((0.0, 7.0), (7.8, 16.5), (19.0, 20.0))]
+    belief = _belief(rocks)
+    res = GapGraphPlanner(horizon=0.0).plan(belief, [Vec2(5, 2.5)], Vec2(35, 2.5), Budget(now=0.0))
+    assert res.success
+    graph = res.extra["graph"]
+    assert any(graph.squeeze(g) > 0.0 for g in res.extra["chain"])  # went through the tight one
+    path = LineString([(p.x, p.y) for p in res.path])
+    assert 7.0 <= path.intersection(LineString([(20, 0), (20, 20)])).centroid.y <= 7.8

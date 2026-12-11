@@ -276,3 +276,22 @@ Results (cars, fog, no avoidance, 8 ships):
 With rollout avoidance on 66 omni ships, 57 got home (55 before) and flew 1.18 times the straight-line distance (1.22 before).
 
 Planned routes now match the visibility graph's to within a few percent. The exception is a gap narrower than a ship plus 2 × 0.15 clearance, which the gap graph treats as closed and the visibility graph squeezes through. There, routes can be about 15% longer. Asteroid seed 3 (drifting rocks) is still slower than A*, 17 s against 11 s. That case is left for when dynamic rocks are tested.
+
+## Tight gaps stay open at a cost (2026-12-11)
+
+Before this change, a gap was open only if a ship fitted with 0.15 to spare on each side, so it had to be at least 1.0 wide. Gaps narrower than that, which a ship could still squeeze through, counted as closed. Now:
+- Rocks are grown by the ship radius + 0.03 (`MARGIN`). Any gap a ship fits through is open.
+- A gap with less than 0.24 of spare width (`COMFORT`) costs up to 4 extra distance units (`SQUEEZE`). The extra cost is largest when the ship only just fits and falls to zero at 0.24. A ship squeezes through when the way round is long, and takes the roomier gap when it is short.
+- Ships still aim at least 0.15 from either end of a gap where the gap allows (`AIM_ROOM` in sim/portal.py).
+- The goal field is now any-angle, like Theta*. A gap whose straight line to the point after the next gap still passes through the next gap links there directly. Without this, long rock-to-border gaps bent routes and made a tight opening look half as far again as it is.
+- Without rock-aware avoidance, every planner now steers round a rock corner that blocks the straight line to its next waypoint. Inside a gap-graph triangle, a rock's corner can stick out between a car and its next gap. With rock-aware avoidance this is left to the avoidance, because doing both fought each other: 2 of 10 cars got home with nh_orca.
+
+Planned routes now match or beat the visibility graph's.
+
+| Cars, fog, no avoidance | gap graph | weighted A* |
+|---|---|---|
+| no wall, 4 seeds × 2 maps | 64/64 home, 7.5–7.8 s | 64/64 home, 6.2–6.7 s |
+| wall across the route, polygons | 24/24 | 23/24 |
+| wall across the route, asteroids | 21/24 | 21/24 |
+
+With rollout avoidance on 66 omni ships, 56 got home and flew 1.17 times the straight-line distance. Runs vary by about ±2 ships between repeats.

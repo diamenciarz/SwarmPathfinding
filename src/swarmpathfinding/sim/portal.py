@@ -25,6 +25,7 @@ from swarmpathfinding.core.geom import Vec2
 
 EDGE_MARGIN = 0.15  # slots use the middle 70 % of a gap
 SPREAD = 2.5  # world units: a group fans out over at most this much of a wide gap
+AIM_ROOM = 0.15  # a ship aims at least this far from either end of a gap, where it fits
 
 
 def slot_fraction(rank: int) -> float:
@@ -63,11 +64,18 @@ class PortalRoute:
             return []
         if self.start is None:
             return [self.slot] * n
-        lo, hi = EDGE_MARGIN, 1.0 - EDGE_MARGIN
         ends = [self.ends(i, now) for i in range(n)]
-        cross = funnel_fractions(self.start, ends, self.tail, lo, hi)
+        # Keep the aim point AIM_ROOM clear of both rocks where the gap allows
+        # (the planner's gaps reach to within a ship radius + 0.03 of the rocks);
+        # a gap too tight for that is aimed at its middle.
+        los = []
+        for p, q in ends:
+            w = max(float(np.linalg.norm(q - p)), 1e-6)
+            los.append(min(0.5, max(EDGE_MARGIN, AIM_ROOM / w)))
+        cross = funnel_fractions(self.start, ends, self.tail, EDGE_MARGIN, 1.0 - EDGE_MARGIN)
         out = []
-        for (p, q), u in zip(ends, cross):
+        for (p, q), u, lo in zip(ends, cross, los):
+            hi = 1.0 - lo
             w = float(np.linalg.norm(q - p))
             band = min(hi - lo, SPREAD / max(w, 1e-6))
             out.append(min(hi, max(lo, u + (self.slot - 0.5) * band)))

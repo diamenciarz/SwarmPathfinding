@@ -162,6 +162,8 @@ class Simulation:
         self.retry_at: dict[int, float] = {}
         self._sight_tree: tuple | None = None  # (key, STRtree of remembered rocks)
         self._sight_due: dict[int, float] = {}  # ship -> next look-ahead check
+        self._round_due: dict[int, float] = {}  # ship -> next blocked-line check
+        self._detours: dict[int, tuple] = {}  # ship -> (corner to steer round, the target it was for)
         self.dirty: list[int] = []
         self.plan_ms = 0.0
         self.record_focus_trace = False
@@ -253,6 +255,8 @@ class Simulation:
         self.plan_gen.clear()
         self.retry_at.clear()
         self._sight_due.clear()
+        self._round_due.clear()
+        self._detours.clear()
         self._sight_tree = None
         self.dirty = []
         self.stats = SimStats(travelled={a.id: 0.0 for a in self.scenario.agents})
@@ -401,6 +405,8 @@ class Simulation:
         self.dirty = [a.id for a in self.scenario.agents]
         self.retry_at.clear()
         self._sight_due.clear()
+        self._round_due.clear()
+        self._detours.clear()
         self._sight_tree = None
         self._plan_dirty(budget_ms=None if sync else PLAN_BUDGET_MS)
 
@@ -664,7 +670,7 @@ class Simulation:
                     pref[k] = (v.x, v.y)
                     has_target[k] = True
                 continue
-            target = wps[0]
+            target = self._round_rock(agent, wps[0], pass_eps)
             delta = target - agent.pos
             dist = delta.length()
             if chassis.holonomic:
@@ -817,6 +823,58 @@ class Simulation:
             far = j
         if far:
             del wps[:far]
+
+    def _round_rock(self, agent, target: Vec2, eps: float) -> Vec2:
+        """The point to steer at for `target`: the target itself, or, if a
+        remembered rock lies on the straight line to it, a corner just off that
+        rock from which both legs are clear. A gap route only says which gaps
+        to pass; inside a triangle a rock's corner can still stick out between
+        the ship and its next gap (cars without avoidance drove into it and
+        stalled). Re-checked about five times a second. Only without
+        rock-aware avoidance, which does this job itself."""
+        sc = self.scenario
+        if sc is None or sc.belief.kind != "continuous" or self.avoidance not in ("none", "orca"):
+            return target  # rock-aware avoidance steers round rocks itself (doing both fought: 2/10 cars home)
+        aid = agent.id
+        held = self._detours.get(aid)
+        if held is not None and (held[1].dist(target) > 0.5 or agent.pos.dist(held[0]) < eps):
+            self._detours.pop(aid)  # reached the corner, or heading somewhere else now
+            held = None
+        if self.now < self._round_due.get(aid, -1.0):
+            return held[0] if held is not None else target
+        self._round_due[aid] = self.now + SIGHT_EVERY_S
+        self._detours.pop(aid, None)
+        tree = self._sight_rocks()
+        if tree is None:
+            return target
+        reach = agent.radius + SIGHT_MARGIN
+        here = (agent.pos.x, agent.pos.y)
+        line = shapely.LineString([here, (target.x, target.y)])
+        hits = tree.query(line, predicate="dwithin", distance=reach)
+        if not len(hits):
+            return target
+        polys = tree.geometries
+        # the blocking rock nearest the ship
+        k_rock = min((int(i) for i in hits), key=lambda i: polys[i].distance(shapely.Point(here)))
+        rock = polys[k_rock]
+        ring = rock.buffer(reach + 0.25, quad_segs=2).exterior.coords
+        best = None
+        for x, y in ring:
+            leg1 = shapely.LineString([here, (x, y)])
+            leg2 = shapely.LineString([(x, y), (target.x, target.y)])
+            # the first leg runs off the blocking rock (the ship may be pressed
+            # against it): only other rocks count there
+            if any(int(i) != k_rock for i in tree.query(leg1, predicate="dwithin", distance=agent.radius)):
+                continue
+            if len(tree.query(leg2, predicate="dwithin", distance=reach)):
+                continue
+            d = leg1.length + leg2.length
+            if best is None or d < best[0]:
+                best = (d, Vec2(float(x), float(y)))
+        if best is None:
+            return target  # no single corner clears it: leave it to the planner
+        self._detours[aid] = (best[1], target)
+        return best[1]
 
     def _sight_rocks(self):
         sc = self.scenario
