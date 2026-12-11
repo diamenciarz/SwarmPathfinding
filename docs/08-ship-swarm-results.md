@@ -295,3 +295,22 @@ Planned routes now match or beat the visibility graph's.
 | wall across the route, asteroids | 21/24 | 21/24 |
 
 With rollout avoidance on 66 omni ships, 56 got home and flew 1.17 times the straight-line distance. Runs vary by about ±2 ships between repeats.
+
+## Drifting rocks: reuse instead of redo (2026-12-11)
+
+Profiled with 40 omni ships, fog, cone vision, rollout avoidance and half the rocks drifting. Before this change, drifting rocks roughly tripled the replans. Most of them were not needed: whenever the fleet's map changed (several times a second with drifting rocks), every ship parked round its goal planned again. Planning itself was only about 10% of a frame. The rest went to avoidance (about 40%), fog vision (about 20%) and moving the rocks (about 12%).
+
+What changed:
+- **Parked ships stay parked.** A ship that has reached its goal plans again only if it is pushed more than 2.0 (`PARK_SLACK`) farther from the goal than where it parked.
+- **The planning grid redraws only changed rocks.** Each rock's raster stamp is kept with a per-cell count, so a new map version redraws only the rocks that were discovered, forgotten or seen off their predicted track. The result matches a full redraw cell for cell.
+- **Drifting rocks are moved, not rebuilt.** The world translates each rock's polygon with one vectorised shapely call and carries its centroid along. Avoidance keeps each believed rock's hull and inflate directions once per sighting, so each frame needs one add instead of hull + inflate. Grown outlines and edge planes are cached per radius and moved with the rock.
+- **Fog vision is cheaper.** The "eye pressed against a rock" check is one vectorised call, and corners are read only for rocks someone actually sees.
+
+| 30 s, seed 2 | before | after |
+|---|---|---|
+| gap graph, still rocks: frame / plans | 28.3 ms / 747 | 23.4 ms / 765 |
+| gap graph, drifting rocks | 31.3 ms / 1634 | 22.1 ms / 816 |
+| weighted A*, still rocks | 24.2 ms / 475 | 18.8 ms / 375 |
+| weighted A*, drifting rocks | 33.4 ms / 1249 (19 failed) | 17.8 ms / 480 (1 failed) |
+
+Arrivals are unchanged (35–40 of 40). The gap graph's own planning cost barely moved, because parked ships' replans were cheap goal-field lookups. Its remaining cost is the graph rebuild every 0.5 s while rocks drift plus re-growing the goal field. Carrying the goal field over a drift-only rebuild would save at most about 2% of a frame, so it was left out: the field is still exact for the graph it was built on.

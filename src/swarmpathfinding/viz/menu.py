@@ -3,8 +3,6 @@
 Tabs:
   1 Scenario  - pick scenario traits on the left, see which planners can run it
                 on the right (with how well they fit and why), then Apply.
-                A switch per planner picks which ones the side panel's
-                Planner selector cycles through (saved between runs).
   2 Planners  - every planner against every trait value, with the notes that
                 explain each adaptation, and a card for the selected planner.
 
@@ -51,7 +49,6 @@ from swarmpathfinding.viz.colors import (
     TOGGLE_ON,
 )
 from swarmpathfinding.viz.panel import Check, Cycle, SidePanel, Slider
-from swarmpathfinding.viz.prefs import LabPrefs
 
 TABS = ("Scenario", "Planners", "Benchmark", "Results")
 FIT_LABEL = {Fit.DESIGNED: "designed for it", Fit.OK: "works as is", Fit.ADAPTED: "adapted", Fit.CANNOT: "cannot run"}
@@ -166,16 +163,6 @@ def _button(surface, rect: pygame.Rect, label: str, font, mouse, primary=False, 
     surface.blit(img, img.get_rect(center=rect.center))
 
 
-def draw_switch(surface, rect: pygame.Rect, on: bool, hot: bool) -> None:
-    """A small pill switch: knob right and filled when on."""
-    r = rect.height // 2
-    pygame.draw.rect(surface, TOGGLE_ON if on else BUTTON, rect, border_radius=r)
-    if hot:
-        pygame.draw.rect(surface, ACCENT, rect, 1, border_radius=r)
-    knob_x = rect.right - r if on else rect.x + r
-    pygame.draw.circle(surface, PANEL_FG if on else PANEL_MUTED, (knob_x, rect.centery), r - 3)
-
-
 def planner_class(name: str):
     ensure_builtin_planners()
     return _REGISTRY.get(name)
@@ -237,9 +224,6 @@ class ScenarioTab:
         self.compare: list[str] = []  # 2-4 ticked planners open compare panes
         self._rows: list[tuple[pygame.Rect, str, bool]] = []
         self._ticks: list[tuple[pygame.Rect, str]] = []
-        self._switches: list[tuple[pygame.Rect, str]] = []  # "in selector" switches
-        self._show_all_rect = pygame.Rect(0, 0, 0, 0)
-        self._hide_all_rect = pygame.Rect(0, 0, 0, 0)
         self._apply_rect = pygame.Rect(0, 0, 0, 0)
         self._random_rect = pygame.Rect(0, 0, 0, 0)
         self._cancel_rect = pygame.Rect(0, 0, 0, 0)
@@ -340,16 +324,7 @@ class ScenarioTab:
             self.randomise()
         elif self._cancel_rect.collidepoint(event.pos):
             self.menu.close()
-        elif self._show_all_rect.collidepoint(event.pos):
-            self.set_selector(list_planners())
-        elif self._hide_all_rect.collidepoint(event.pos):
-            self.set_selector([])
         else:
-            for rect, name in self._switches:
-                if rect.collidepoint(event.pos) and self._list_rect.collidepoint(event.pos):
-                    self.menu.prefs.toggle(name)
-                    self.menu.selector_changed()
-                    return
             for rect, name in self._ticks:
                 if rect.collidepoint(event.pos):
                     self.toggle_compare(name)
@@ -357,11 +332,6 @@ class ScenarioTab:
             for rect, name, runnable in self._rows:
                 if runnable and rect.collidepoint(event.pos):
                     self.planner = name
-
-    def set_selector(self, names: list[str]) -> None:
-        """Show exactly `names` in the Planner selector (the running one always stays)."""
-        self.menu.prefs.show_only(names, list_planners())
-        self.menu.selector_changed()
 
     def apply(self) -> None:
         if not compatibility(self.planner, self.traits()).runnable:
@@ -386,7 +356,7 @@ class ScenarioTab:
         right = pygame.Rect(area.x + form_w + 22, area.y, area.width - form_w - 22, area.height - footer_h)
         y = _text(surface, "THIS SCENARIO", (right.x, right.y + 6), m.small, ACCENT) + 2
         y = self._draw_chips(surface, right.x, y, right.width) + 8
-        y = self._draw_list_header(surface, right, y, mouse)
+        y = _text(surface, "PLANNERS  (click one to pick it; tick 2-4 to compare them side by side)", (right.x, y), m.small, ACCENT) + 4
         self._list_rect = pygame.Rect(right.x, y, right.width, right.bottom - y)
         self._draw_list(surface, self._list_rect, mouse)
 
@@ -403,25 +373,6 @@ class ScenarioTab:
         _button(surface, self._random_rect, "Randomise", m.small, mouse)
         _button(surface, self._apply_rect, label, m.small, mouse, primary=True, enabled=runnable)
         _button(surface, self._cancel_rect, "Cancel", m.small, mouse)
-
-    def _draw_list_header(self, surface, right: pygame.Rect, y: int, mouse) -> int:
-        """PLANNERS title, then the selector summary with Show all / Hide all."""
-        m = self.menu
-        _text(surface, "PLANNERS", (right.x, y), m.small, ACCENT)
-        names = list_planners()
-        n_shown = sum(m.prefs.shown(n) for n in names)
-        bw = 74
-        self._hide_all_rect = pygame.Rect(right.right - 8 - bw, y - 3, bw, 22)
-        self._show_all_rect = pygame.Rect(self._hide_all_rect.x - 6 - bw, y - 3, bw, 22)
-        _button(surface, self._show_all_rect, "Show all", m.small, mouse, enabled=n_shown < len(names))
-        _button(surface, self._hide_all_rect, "Hide all", m.small, mouse, enabled=n_shown > 0)
-        summary = m.small.render(f"Planner selector: {n_shown} of {len(names)}", True, PANEL_FG)
-        surface.blit(summary, (self._show_all_rect.x - 12 - summary.get_width(), y))
-        y += 22
-        hint = "Click a planner to pick it, tick 2-4 to compare them. Switch on = listed in the side panel's Planner selector (remembered)."
-        for ln in wrap(hint, m.small, right.width - 8):
-            y = _text(surface, ln, (right.x, y), m.small, PANEL_MUTED)
-        return y + 8
 
     def _draw_chips(self, surface, x, y, width) -> int:
         m = self.menu
@@ -452,7 +403,6 @@ class ScenarioTab:
         surface.set_clip(area)
         self._rows = []
         self._ticks = []
-        self._switches = []
         y = area.y - self.list_scroll
         line = m.small.get_linesize()
         for name, comp in rows:
@@ -481,13 +431,6 @@ class ScenarioTab:
                     pygame.draw.lines(surface, PANEL_FG, False, [(tick.x + 3, tick.y + 8), (tick.x + 6, tick.y + 12), (tick.x + 13, tick.y + 4)], 2)
                 surface.blit(m.small.render("compare", True, PANEL_MUTED), (tick.right + 6, tick.y))
                 self._ticks.append((pygame.Rect(tick.x - 4, tick.y - 4, 96, 24), name))
-            # "in selector" switch, for every planner (runnable here or not)
-            sw = pygame.Rect(rect.right - 150 - 96 - 112, rect.y + 7, 30, 16)
-            shown = m.prefs.shown(name)
-            hit = pygame.Rect(sw.x - 4, sw.y - 4, 106, 24)
-            draw_switch(surface, sw, shown, hit.collidepoint(mouse) and area.collidepoint(mouse))
-            surface.blit(m.small.render("selector", True, PANEL_FG if shown else PANEL_MUTED), (sw.right + 6, sw.y))
-            self._switches.append((hit, name))
             ny = rect.y + 30
             for ln in note_lines:
                 ny = _text(surface, ln, (rect.x + 34, ny), m.small, PANEL_MUTED)
@@ -686,11 +629,8 @@ class MenuOverlay:
         small: pygame.font.Font,
         on_apply: ApplyFn,
         current_config: Callable[[], dict[str, Any]],
-        prefs: LabPrefs | None = None,
     ) -> None:
         self.font = font
-        self.prefs = prefs if prefs is not None else LabPrefs()  # in memory unless given
-        self.on_selector_change: Callable[[], None] | None = None
         self.small = small
         self.on_apply = on_apply
         self.current_config = current_config
@@ -710,10 +650,6 @@ class MenuOverlay:
 
         self.benchmark = BenchmarkTab(self)
         self.results = ResultsTab(self)
-
-    def selector_changed(self) -> None:
-        if self.on_selector_change:
-            self.on_selector_change()
 
     def start_benchmark(self, runner, mode: str) -> None:
         """mode: 'headless' or a visual speed ('x4', 'x16', 'max')."""

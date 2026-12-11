@@ -31,7 +31,6 @@ from swarmpathfinding.viz.draw import (
 from swarmpathfinding.viz.colors import PANE_EDGE
 from swarmpathfinding.sim.avoid import AVOIDANCE
 from swarmpathfinding.viz.menu import AVOID_LABEL, MenuOverlay, planner_label, set_form_values
-from swarmpathfinding.viz.prefs import LabPrefs
 from swarmpathfinding.viz.orca_view import draw_orca
 from swarmpathfinding.viz.chassis_view import draw_chassis
 from swarmpathfinding.physics.chassis import CHASSIS, CHASSIS_LABEL
@@ -83,7 +82,6 @@ class LiveApp:
         self.compare_sims: list[Simulation] = []
         self.players: list[SearchPlayer] = [SearchPlayer()]
         self.search_bar = SearchBar(self.small)
-        self.prefs = LabPrefs.load()  # planners hidden from the Planner selector
         self.panel = self._make_panel()
         self.paused = True
         self.place_goal = False
@@ -94,7 +92,6 @@ class LiveApp:
         self.extra_config: dict = {}
         if settings is not None:
             apply_settings(self.panel, settings)
-            self.select_planner(settings.planner)
             self.extra_config["edit_at"] = settings.edit_at
         self._sync_panel_state()
         self.sim = Simulation(self._config())
@@ -102,8 +99,7 @@ class LiveApp:
         if self.sim.record_focus_trace:
             self.sim.replan_all(sync=True)  # the first plans ran before the flag was set
         self._fit()
-        self.menu = MenuOverlay(self.font, self.small, self.apply_config, lambda: self._config().as_dict(), prefs=self.prefs)
-        self.menu.on_selector_change = self.select_planner
+        self.menu = MenuOverlay(self.font, self.small, self.apply_config, lambda: self._config().as_dict())
         self.menu.on_close = self._menu_closed
         self.menu.on_bench_start = self._bench_started
         self._paused_before_menu = True
@@ -183,7 +179,7 @@ class LiveApp:
         if sim is not None and sim is not self.sim:
             self.sim = sim
             set_form_values(self.panel, {k: v for k, v in sim.config.as_dict().items() if k != "planner"})
-            self.select_planner(sim.config.planner)
+            self.panel.get("planner").index = self.panel.get("planner").options.index(sim.config.planner)
             self._sync_panel_state()
             self._fit()
 
@@ -195,8 +191,6 @@ class LiveApp:
         planner_only = set(values) == {"planner"}
         panel_keys = {w.key for w in self.panel.widgets}
         set_form_values(self.panel, {k: v for k, v in values.items() if k in panel_keys})
-        if "planner" in values:
-            self.select_planner(values["planner"])  # it may be hidden from the selector
         for k, v in values.items():
             if k not in panel_keys and k in SIM_KEYS:
                 self.extra_config[k] = v
@@ -249,7 +243,6 @@ class LiveApp:
         panel = SidePanel(pygame.Rect(0, 0, PANEL_W, 800), self.font, self.small)
         planners = list_planners() or ["none"]
         default_planner = "weighted_a_star" if "weighted_a_star" in planners else planners[0]
-        shown = self.prefs.selector_options(planners, default_planner)
         panel.sections = ["Scenario", "Swarm", "Planner", "Search"]
         panel.widgets = [
             Cycle("world_kind", "World", ["grid", "continuous"], 0, section="Scenario"),
@@ -283,7 +276,7 @@ class LiveApp:
             Check("car_reverse", "Cars can reverse", True, section="Swarm"),
             Check("show_chassis", "Show ship physics (focus)", True, section="Swarm"),
             Check("chassis_all", "... arrows on every ship", False, section="Swarm"),
-            Cycle("planner", "Planner", shown, shown.index(default_planner), section="Planner"),
+            Cycle("planner", "Planner", planners, planners.index(default_planner), section="Planner"),
             Slider("w", "Weight w", 1.0, 3.0, 1.0, section="Planner"),
             Slider("check_every_s", "Route check every (s)", 0.0, 3.0, 0.0, section="Planner"),
             Check("show_search", "Show search", False, section="Planner"),
@@ -331,7 +324,6 @@ class LiveApp:
                 sim.set_view_option(los=bool(value))
             return
         if key == "planner":
-            self.select_planner(value)  # drops a hidden planner we just left
             self.sim.set_planner(value, sync=self.paused)
             return
         if key == "w":
@@ -369,14 +361,6 @@ class LiveApp:
         self.panel.get("show_chassis").visible = physical
         self.panel.get("car_reverse").visible = not grid and vals["chassis"] == "car"
         self.panel.get("chassis_all").visible = physical and bool(vals["show_chassis"])
-
-    def select_planner(self, name: str | None = None) -> None:
-        """Point the Planner selector at `name` (default: its current value) and
-        rebuild its options: the planners not hidden in the lab menu, plus this one."""
-        cycle = self.panel.get("planner")
-        name = name or cycle.value
-        cycle.options = self.prefs.selector_options(list_planners() or ["none"], name)
-        cycle.index = cycle.options.index(name) if name in cycle.options else 0
 
     def _pane_planners(self, first: str) -> list[str]:
         others = [s.config.planner for s in getattr(self, "compare_sims", [])]
@@ -448,7 +432,7 @@ class LiveApp:
         if len(planners) < 2:
             self.compare_sims = []
         else:
-            self.select_planner(planners[0])
+            self.panel.get("planner").index = self.panel.get("planner").options.index(planners[0])
             cfg = self._config()
             self.sim.rebuild(cfg)
             self.compare_sims = [Simulation(cfg.with_(planner=p)) for p in planners[1:]]

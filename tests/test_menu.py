@@ -115,7 +115,7 @@ def test_compatibility_rows_select_planner():
     app.draw()
     tab = app.menu.scenario
     rect, name, _ = next(r for r in tab._rows if r[1] == "none")
-    _click(app, (rect.x + 60, rect.centery))  # left part: the name, not a switch
+    _click(app, rect.center)
     assert tab.planner == "none"
 
 

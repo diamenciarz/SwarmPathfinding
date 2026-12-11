@@ -86,35 +86,67 @@ def _grid_grid(belief: BeliefMap) -> PlanGrid:
 
 
 def _continuous_grid(belief: BeliefMap, agent_radius: float, resolution: float) -> PlanGrid:
+    """Rasterise the believed rocks. Incremental: each rock's stamp is kept with
+    a per-cell count of the rocks covering it, so a new map version only
+    re-rasterises the rocks whose record changed (a drifting rock re-sighted off
+    its track, a new or forgotten rock) instead of every rock."""
     # The belief raster is one cell per world unit, so its size is the world size.
     w = max(1, int(round(belief.width / resolution)))
     h = max(1, int(round(belief.height / resolution)))
-    blocked = np.zeros((h, w), dtype=bool)
+    key = ("plan_grid_stamps", agent_radius, resolution)
+    state = belief.derived.get(key)
+    if state is None or state[0].shape != (h, w):
+        state = (np.zeros((h, w), dtype=np.int16), {})
+        belief.derived[key] = state
+    count, stamps = state
+    obstacles = belief.obstacles
+    for rid in [rid for rid in stamps if rid not in obstacles]:
+        _unstamp(count, stamps.pop(rid))
+    for rid, rec in obstacles.items():
+        old = stamps.get(rid)
+        if old is not None and (old[0] is rec.vertices or old[0] == rec.vertices):
+            continue
+        if old is not None:
+            _unstamp(count, old)
+            del stamps[rid]
+        stamp = _stamp(rec, agent_radius, resolution, w, h)
+        if stamp is not None:
+            y0, x0, mask = stamp
+            count[y0 : y0 + mask.shape[0], x0 : x0 + mask.shape[1]] += mask
+            stamps[rid] = (rec.vertices, y0, x0, mask)
+    blocked = count > 0
     if not belief.freespace_unknown:
         f = max(1, int(round(1.0 / resolution)))
         unknown = np.repeat(np.repeat(belief.occupancy == UNKNOWN, f, axis=0), f, axis=1)
         if unknown.shape == blocked.shape:
             blocked |= unknown
-    for rec in belief.obstacles.values():
-        if len(rec.vertices) < 3:
-            continue
-        poly = Polygon([(v.x, v.y) for v in rec.vertices])
-        if not poly.is_valid:
-            poly = poly.buffer(0)
-        if agent_radius > 0:
-            poly = poly.buffer(agent_radius, quad_segs=4)
-        if poly.is_empty:
-            continue
-        minx, miny, maxx, maxy = poly.bounds
-        x0 = max(0, int(math.floor(minx / resolution)))
-        x1 = min(w - 1, int(math.floor(maxx / resolution)))
-        y0 = max(0, int(math.floor(miny / resolution)))
-        y1 = min(h - 1, int(math.floor(maxy / resolution)))
-        if x1 < x0 or y1 < y0:
-            continue
-        xs = (np.arange(x0, x1 + 1) + 0.5) * resolution
-        ys = (np.arange(y0, y1 + 1) + 0.5) * resolution
-        gx, gy = np.meshgrid(xs, ys)
-        inside = shapely.contains_xy(poly, gx, gy)
-        blocked[y0 : y1 + 1, x0 : x1 + 1] |= inside
     return PlanGrid(blocked=blocked, cell_size=resolution)
+
+
+def _unstamp(count: np.ndarray, stamp: tuple) -> None:
+    _, y0, x0, mask = stamp
+    count[y0 : y0 + mask.shape[0], x0 : x0 + mask.shape[1]] -= mask
+
+
+def _stamp(rec, agent_radius: float, resolution: float, w: int, h: int):
+    """Cells whose centre lies in the rock grown by the ship radius: (y0, x0, mask)."""
+    if len(rec.vertices) < 3:
+        return None
+    poly = Polygon([(v.x, v.y) for v in rec.vertices])
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    if agent_radius > 0:
+        poly = poly.buffer(agent_radius, quad_segs=4)
+    if poly.is_empty:
+        return None
+    minx, miny, maxx, maxy = poly.bounds
+    x0 = max(0, int(math.floor(minx / resolution)))
+    x1 = min(w - 1, int(math.floor(maxx / resolution)))
+    y0 = max(0, int(math.floor(miny / resolution)))
+    y1 = min(h - 1, int(math.floor(maxy / resolution)))
+    if x1 < x0 or y1 < y0:
+        return None
+    xs = (np.arange(x0, x1 + 1) + 0.5) * resolution
+    ys = (np.arange(y0, y1 + 1) + 0.5) * resolution
+    gx, gy = np.meshgrid(xs, ys)
+    return y0, x0, shapely.contains_xy(poly, gx, gy).astype(np.int16)
