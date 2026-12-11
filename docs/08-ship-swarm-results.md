@@ -314,3 +314,24 @@ What changed:
 | weighted A*, drifting rocks | 33.4 ms / 1249 (19 failed) | 17.8 ms / 480 (1 failed) |
 
 Arrivals are unchanged (35–40 of 40). The gap graph's own planning cost barely moved, because parked ships' replans were cheap goal-field lookups. Its remaining cost is the graph rebuild every 0.5 s while rocks drift plus re-growing the goal field. Carrying the goal field over a drift-only rebuild would save at most about 2% of a frame, so it was left out: the field is still exact for the graph it was built on.
+
+## Faster rollout avoidance, parked ships stay put (2026-12-11)
+
+Stan pointed out that ships keep arriving at the goal and push the parked ones outwards, so parked ships should not fight their way back. `PARK_SLACK` is now 15. A parked ship plans again only if it ends up more than 15 units farther from the goal than where it parked.
+
+Rollout avoidance was about 40% of a frame. It now makes exactly the same choices as before, but faster:
+- Every ship's candidate paths are scored in one batch. Before, there was a Python loop per ship, with a numpy call per ship.
+- The signed distance to each rock is the largest over its edge planes, worked out one edge at a time over all (ship, rock) pairs. That is faster than einsum or matmul for polygons this small.
+- Rocks and neighbours that cannot come near a ship's candidate paths are skipped by a bound that is never wrong:
+  - For rocks: a point at distance d from the rock's centre is at least κ·d − h outside its edge planes.
+  - For neighbours: they are skipped when the fan's reach plus the neighbour's travel cannot close the gap.
+- Results are merged per ship with a segmented reduce instead of `np.minimum.at`.
+- The rocks the focus ship reacted to, which are only used for the debug view, are no longer gathered for every ship.
+
+| Drifting rocks, fog, weighted A* | before | after |
+|---|---|---|
+| 40 omni ships: rollout / frame | 10.1 / 23.4 ms | 5.0 / 16.9 ms |
+| 40 cars | 12.1 / 25.1 ms | 7.2 / 20.3 ms |
+| 100 omni ships | 26.7 / 55.0 ms | 11.7 / 39.5 ms |
+
+A test compares the batched step against a plain per-ship loop with no culling.

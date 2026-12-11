@@ -112,3 +112,58 @@ def test_parked_ships_do_not_replan_when_the_map_changes():
     replanned = parked & set(planned)
     # before PR #26 every parked ship planned again on every map change
     assert len(replanned) <= len(parked) // 2, (replanned, parked)
+
+
+def _rollout_reference(pos, vel, pref, active, headings, steers, radius, chassis, rocks, previous, horizon=av.ROLLOUT_S):
+    """The rollout score evaluated the slow, obvious way: every ship, every
+    nearby rock edge and every neighbour, with no culling."""
+    out = pref.copy()
+    idx = np.nonzero(active & (np.linalg.norm(pref, axis=1) > 1e-3))[0]
+    cands = av._candidates(pref[idx], vel[idx], len(av.ROLLOUT_ANGLES))
+    paths = chassis.rollout_batch(pos[idx], vel[idx], headings[idx], steers[idx], cands, horizon, av.ROLLOUT_DT)
+    steps = int(round(horizon / av.ROLLOUT_DT))
+    times = (np.arange(steps) + 1) * av.ROLLOUT_DT
+    vmax = chassis.params.max_speed
+    future = pos[:, None, :] + vel[:, None, :] * times[None, :, None] * active[:, None, None]
+    for row, i in enumerate(idx):
+        path = paths[row]
+        clear = np.full(path.shape[:2], np.inf)
+        for j in rocks.near(pos[i], vmax * horizon + radius + 0.5):
+            nrm, off = rocks.planes([j], radius)
+            rel = path - rocks.vel[j] * times[None, :, None]
+            clear = np.minimum(clear, (rel @ nrm[0].T - off[0]).max(-1))
+        for j in np.nonzero(active)[0]:
+            if j != i and np.sum((pos[j] - pos[i]) ** 2) < 64.0:
+                clear = np.minimum(clear, np.linalg.norm(path - future[j], axis=-1) - 2 * radius)
+        hit = clear < 0.0
+        first = np.where(hit.any(1), hit.argmax(1), steps)
+        wish = pref[i]
+        wn = float(np.hypot(*wish))
+        progress = ((path[:, -1, :] - pos[i]) * (wish / wn)).sum(1) / (wn * horizon)
+        stray = np.linalg.norm(cands[row] - wish, axis=1) / wn
+        crowd = (np.clip(av.MARGIN - clear, 0.0, None) ** 2).mean(1) / av.MARGIN**2
+        collide = np.where(first < steps, 4.0 + 6.0 * (1.0 - first / steps), 0.0)
+        cost = -progress + 0.15 * stray + 1.5 * crowd + collide + 0.1 * np.linalg.norm(cands[row] - previous[i], axis=1) / vmax
+        out[i] = cands[row, int(np.argmin(cost))]
+    return out
+
+
+def test_batched_rollout_picks_what_the_per_ship_loop_picks():
+    from swarmpathfinding.physics.chassis import make_chassis
+
+    rng = np.random.default_rng(3)
+    b = _belief()
+    for k in range(14):
+        b.obstacles[f"r{k}"] = _rock(f"r{k}", rng.uniform(3, 37), rng.uniform(3, 27), vel=tuple(rng.uniform(-1, 1, 2)) if k % 3 == 0 else (0, 0), h=rng.uniform(0.6, 2.0))
+    rocks = av.Rocks.from_belief(b, 0.5, (40, 30))
+    chassis = make_chassis("omni")
+    n = 30
+    pos = rng.uniform((2, 2), (38, 28), (n, 2))
+    vel = rng.uniform(-2, 2, (n, 2))
+    pref = rng.uniform(-4, 4, (n, 2))
+    active = rng.random(n) > 0.15
+    zeros = np.zeros(n)
+    prev = rng.uniform(-2, 2, (n, 2))
+    got, _ = av.rollout_step(pos, vel, pref, active, zeros, zeros, 0.35, chassis, rocks, previous=prev)
+    want = _rollout_reference(pos, vel, pref, active, zeros, zeros, 0.35, chassis, rocks, prev)
+    assert np.allclose(got, want)
