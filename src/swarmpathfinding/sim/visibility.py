@@ -70,13 +70,18 @@ def clip_by_shadows(agents: list[Agent], feet: list, blockers: list) -> list:
     fi, bi = tree.query(feet, predicate="intersects")
     if len(fi) == 0:
         return feet
-    corners = [np.asarray(blockers[b].exterior.coords)[:-1] for b in range(len(blockers))]
+    corners: dict[int, np.ndarray] = {}  # only for the rocks some eye actually sees
     eyes = np.array([(a.pos.x, a.pos.y) for a in agents])
+    # A rock the eye is pressed against (or inside) hides nothing sensible.
+    near = shapely.distance(np.asarray(blockers, dtype=object)[bi], shapely.points(eyes[fi])) < 1e-6
     pts, idx, owner = [], [], []
-    for k, (f, b) in enumerate(zip(fi.tolist(), bi.tolist())):
-        if shapely.distance(blockers[b], shapely.Point(eyes[f])) < 1e-6:
-            continue  # pressed against (or inside) it: it hides nothing sensible
-        sp = shadow_points(eyes[f], corners[b], agents[f].vision.radius)
+    for f, b, skip in zip(fi.tolist(), bi.tolist(), near.tolist()):
+        if skip:
+            continue
+        cb = corners.get(b)
+        if cb is None:
+            cb = corners[b] = shapely.get_coordinates(blockers[b].exterior)[:-1]
+        sp = shadow_points(eyes[f], cb, agents[f].vision.radius)
         pts.append(sp)
         idx.append(np.full(len(sp), len(owner)))
         owner.append(f)

@@ -226,6 +226,32 @@ def escape_line(rel: list, v_other) -> Line:
     return Line(v_other[0] + nx * s, v_other[1] + ny * s, ny, -nx)
 
 
+def _planes(poly: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    e = np.roll(poly, -1, axis=0) - poly
+    e /= np.maximum(np.linalg.norm(e, axis=1, keepdims=True), EPS)
+    nrm = np.stack([e[:, 1], -e[:, 0]], axis=1)
+    return nrm, (poly * nrm).sum(1)
+
+
+def _rock_shape(shapes: dict, rec):
+    """A record's convex outline relative to its position, with the inflate
+    direction of each corner, computed once per observed shape: a drifting rock
+    only translates, so each frame needs one add instead of hull + inflate."""
+    hit = shapes.get(rec.id)
+    if hit is not None and hit[0] is rec.vertices and hit[1] is rec.position:
+        return hit[2]
+    pts = np.array([(v.x - rec.position.x, v.y - rec.position.y) for v in rec.vertices], dtype=float)
+    if len(pts) < 3:
+        shape = None
+    else:
+        rel = hull(pts)
+        bis = inflate(rel, 1.0) - rel  # inflate(p, r) == p + bis * r
+        c = rel.mean(axis=0)
+        shape = (rel, bis, c, float(np.max(np.linalg.norm(rel - c, axis=1))), {})
+    shapes[rec.id] = (rec.vertices, rec.position, shape)
+    return shape
+
+
 @dataclass(slots=True)
 class Rocks:
     """The rocks the fleet believes in right now, ready for avoidance."""
@@ -236,6 +262,9 @@ class Rocks:
     reach: np.ndarray  # (m,) outline radius around the center
     _grown: dict = field(default_factory=dict)
     n_edges: int = 0  # the first n_edges entries are the map's edge walls (not drawn)
+    # rock index -> (per-radius cache, outline relative to `off`, off) for rocks
+    # with an exact outline: their grown shapes are cached across frames and moved
+    src: dict = field(default_factory=dict)
 
     @classmethod
     def from_belief(cls, belief, now: float, size: tuple[float, float] | None = None) -> Rocks:
@@ -251,24 +280,31 @@ class Rocks:
                 vel.append((0.0, 0.0))
                 cen.append(c)
                 reach.append(float(np.max(np.linalg.norm(poly - c, axis=1))))
+        shapes = belief.derived.setdefault("avoid_shapes", {})
+        src: dict = {}
         for rec in belief.obstacles.values():
-            pos = rec.ghost_position(now)
-            d = pos - rec.position
-            pts = np.array([(v.x + d.x, v.y + d.y) for v in rec.vertices], dtype=float)
-            if len(pts) < 3:
+            shape = _rock_shape(shapes, rec)
+            if shape is None:
                 continue
-            poly = hull(pts)
+            rel, bis, rel_c, rel_reach, per_r = shape
+            pos = rec.ghost_position(now)
+            off = np.array((pos.x, pos.y))
             grow = rec.uncertainty(now)
             if grow > 1e-3:
-                poly = inflate(poly, grow)
-            c = poly.mean(axis=0)
+                poly = rel + bis * grow + off  # == inflate(rel + off, grow)
+                c = poly.mean(axis=0)
+                reach.append(float(np.max(np.linalg.norm(poly - c, axis=1))))
+            else:
+                poly = rel + off
+                c = rel_c + off
+                reach.append(rel_reach)
+                src[len(polys)] = (per_r, rel, off)
             polys.append(poly)
             vel.append((rec.velocity.x, rec.velocity.y))
             cen.append(c)
-            reach.append(float(np.max(np.linalg.norm(poly - c, axis=1))))
         if not polys:
             return cls([], np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0))
-        return cls(polys, np.array(vel), np.array(cen), np.array(reach), n_edges=4 if size is not None else 0)
+        return cls(polys, np.array(vel), np.array(cen), np.array(reach), n_edges=4 if size is not None else 0, src=src)
 
     @classmethod
     def from_belief_empty(cls) -> Rocks:
@@ -279,7 +315,16 @@ class Rocks:
         key = (j, round(r, 6))
         out = self._grown.get(key)
         if out is None:
-            out = [tuple(map(float, q)) for q in inflate(self.polys[j], r)]
+            src = self.src.get(j)
+            if src is None:
+                arr = inflate(self.polys[j], r)
+            else:
+                per_r, rel, off = src
+                g = per_r.get(key[1])
+                if g is None:
+                    g = per_r[key[1]] = inflate(rel, r)
+                arr = g + off
+            out = list(map(tuple, arr.tolist()))
             self._grown[key] = out
         return out
 
@@ -292,11 +337,15 @@ class Rocks:
             key = (int(j), round(r, 6), "planes")
             hp = self._grown.get(key)
             if hp is None:
-                poly = np.array(self.grown(int(j), r))
-                e = np.roll(poly, -1, axis=0) - poly
-                e /= np.maximum(np.linalg.norm(e, axis=1, keepdims=True), EPS)
-                nrm = np.stack([e[:, 1], -e[:, 0]], axis=1)
-                hp = (nrm, (poly * nrm).sum(1))
+                src = self.src.get(int(j))
+                if src is None:
+                    hp = _planes(np.array(self.grown(int(j), r)))
+                else:
+                    per_r, rel, off = src
+                    rp = per_r.get(key[1:])
+                    if rp is None:
+                        rp = per_r[key[1:]] = _planes(inflate(rel, r))
+                    hp = (rp[0], rp[1] + rp[0] @ off)  # a translated plane keeps its normal
                 self._grown[key] = hp
             rows.append(hp)
         m = max(len(h[1]) for h in rows)

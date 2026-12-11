@@ -45,6 +45,7 @@ ARRIVE_EPS = 0.5
 PLAN_BUDGET_MS = 8.0  # replanning time per step; the rest waits for the next step
 STUCK_S = 1.0  # a ship pinned this long replans from where it is
 RETRY_S = 0.5
+PARK_SLACK = 2.0  # a parked ship pushed this much farther from its goal plans again
 SIGHT_EVERY_S = 0.2  # how often a ship looks for a farther path point in clear view
 SIGHT_RANGE = 20.0  # ... up to this far ahead
 SIGHT_MARGIN = 0.15  # ... with this much room beyond its radius
@@ -233,6 +234,7 @@ class Simulation:
         self._touching_pairs: set = set()
         self._touching_rocks: set = set()
         self.next_check = {}
+        self.park_d = {}  # parked ship -> its distance to the goal when it parked
         self.next_vision = 0.0
         self.routes = {}
         ranks: dict[int, int] = {}
@@ -404,6 +406,7 @@ class Simulation:
         assert self.scenario is not None
         self.dirty = [a.id for a in self.scenario.agents]
         self.retry_at.clear()
+        self.park_d.clear()
         self._sight_due.clear()
         self._round_due.clear()
         self._detours.clear()
@@ -441,6 +444,7 @@ class Simulation:
                 self._count_plan(result)
             self.results[aid] = result
             self.plan_gen[aid] = sc.belief.generation
+            self.park_d.pop(aid, None)
             self.routes.pop(aid, None)
             if result.success and result.extra.get("portals"):
                 route = PortalRoute(result.extra["portals"], result.extra.get("t_plan", self.now), goal, self.slots.get(aid, 0.5), agent.pos)
@@ -491,8 +495,14 @@ class Simulation:
             wps = self.waypoints.get(aid)
             if not wps:
                 if self.retry_at.get(aid, 0.0) <= self.now and self.plan_gen.get(aid) != gen:
-                    if agent.pos.dist(self.goal_for(agent)) > ARRIVE_EPS:
+                    d = agent.pos.dist(self.goal_for(agent))
+                    park = self.park_d.get(aid)
+                    # A parked ship stays parked when the map changes, unless it
+                    # was pushed well away: its crowd still sits round the goal.
+                    if d > ARRIVE_EPS and (park is None or d > park + PARK_SLACK):
                         self.dirty.append(aid)
+                    else:
+                        self.plan_gen[aid] = gen
                 continue
             if self.plan_gen.get(aid) == gen:
                 continue
@@ -559,6 +569,8 @@ class Simulation:
             if agent.id not in self.stats.arrived_at and self.arrived(agent):
                 self.stats.arrived_at[agent.id] = self.now
                 self.stats.trips.append(self.now - self.stats.order_at.get(agent.id, 0.0))
+            if agent.id not in self.park_d and self.arrived(agent):
+                self.park_d[agent.id] = agent.pos.dist(self.goal_for(agent))
         self.stats.frame_plan_ms.append(self.stats.plan_ms - plan0)
         self.stats.frame_avoid_ms.append(self.avoid_ms - avoid0)
 
