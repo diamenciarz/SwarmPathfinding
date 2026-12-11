@@ -193,3 +193,30 @@ def test_funnel_fractions_find_the_taut_crossings():
     # a portal entirely above the line: the taut path bends at its lower end
     above = [(np.array([5.0, 1.0]), np.array([5.0, 3.0]))]
     assert funnel_fractions(s, above, g, 0.0, 1.0)[0] == 0.0
+
+
+def test_shared_route_broken_by_a_new_rock_is_dropped():
+    rocks = _wall_with_gap()
+    old = _belief(rocks)
+    planner = GapGraphPlanner(horizon=100.0)
+    planner.plan(old, [Vec2(5, 2)], Vec2(35, 3), Budget(now=0.0))
+    remembered = dict(old.derived["gap_tables"])
+    # a wall placed right in the opening: the remembered route now runs into it
+    belief = _belief(rocks + [(box(19, 8.9, 21, 11.1), (0, 0))])
+    belief.derived["gap_tables"] = remembered
+    res = planner.plan(belief, [Vec2(5, 4)], Vec2(35, 3), Budget(now=0.0))
+    if res.success:
+        path = LineString([(p.x, p.y) for p in res.path])
+        assert path.intersection(box(19, 8.9, 21, 11.1)).length < 1e-6
+
+
+def test_ships_head_for_the_farthest_path_point_in_view():
+    sim = Simulation(SimConfig(world_kind="continuous", map_kind="polygons", n_agents=1, seed=1, planner="weighted_a_star"))
+    sim.step(1 / 30, sync_plans=True)
+    agent = sim.scenario.agents[0]
+    sim.scenario.belief.obstacles.clear()  # nothing known in the way
+    sim._sight_tree = None
+    sim._sight_due.clear()
+    wps = [agent.pos + Vec2(0.5 * k, 0.0) for k in range(1, 8)]
+    sim._skip_in_sight(agent, wps)
+    assert len(wps) == 1 and wps[0] == agent.pos + Vec2(3.5, 0.0)
