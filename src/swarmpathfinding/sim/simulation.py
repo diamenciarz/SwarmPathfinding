@@ -45,6 +45,9 @@ ARRIVE_EPS = 0.5
 PLAN_BUDGET_MS = 8.0  # replanning time per step; the rest waits for the next step
 STUCK_S = 1.0  # a ship pinned this long replans from where it is
 RETRY_S = 0.5
+SIGHT_EVERY_S = 0.2  # how often a ship looks for a farther path point in clear view
+SIGHT_RANGE = 20.0  # ... up to this far ahead
+SIGHT_MARGIN = 0.15  # ... with this much room beyond its radius
 VISION_EVERY_S = 0.1  # polygon worlds under fog: how often the swarm looks around  # how often an agent without a path tries again
 CHANGES = ("none", "slow_edit")
 
@@ -157,6 +160,8 @@ class Simulation:
         self.waypoints: dict[int, list[Vec2]] = {}
         self.plan_gen: dict[int, int] = {}
         self.retry_at: dict[int, float] = {}
+        self._sight_tree: tuple | None = None  # (key, STRtree of remembered rocks)
+        self._sight_due: dict[int, float] = {}  # ship -> next look-ahead check
         self.dirty: list[int] = []
         self.plan_ms = 0.0
         self.record_focus_trace = False
@@ -247,6 +252,8 @@ class Simulation:
         self.waypoints.clear()
         self.plan_gen.clear()
         self.retry_at.clear()
+        self._sight_due.clear()
+        self._sight_tree = None
         self.dirty = []
         self.stats = SimStats(travelled={a.id: 0.0 for a in self.scenario.agents})
         self.planner = create_planner(c.planner)
@@ -393,6 +400,8 @@ class Simulation:
         assert self.scenario is not None
         self.dirty = [a.id for a in self.scenario.agents]
         self.retry_at.clear()
+        self._sight_due.clear()
+        self._sight_tree = None
         self._plan_dirty(budget_ms=None if sync else PLAN_BUDGET_MS)
 
     def _plan_dirty(self, budget_ms: float | None) -> None:
@@ -626,6 +635,8 @@ class Simulation:
                     self.dirty.append(agent.id)  # past the planned horizon: look further
             while len(wps) > 1 and agent.pos.dist(wps[0]) < pass_eps:
                 wps.pop(0)
+            if route is None and len(wps) > 1:
+                self._skip_in_sight(agent, wps)
             if wps and agent.pos.dist(wps[0]) < end_eps:
                 wps.pop(0)
             if physical and not avoid:
@@ -777,6 +788,46 @@ class Simulation:
             self.stuck_s[agent.id] = t
         else:
             self.stuck_s[agent.id] = 0.0
+
+    def _skip_in_sight(self, agent, wps: list[Vec2]) -> None:
+        """Head for the farthest path point in clear view, instead of the next
+        one. A grid path is a chain of short legs; a ship pushed a little off it
+        on open ground otherwise brakes and turns back to the nearest point.
+
+        Clear = no rock the swarm remembers within a ship radius of the line.
+        Checked about five times a second per ship, staggered."""
+        sc = self.scenario
+        if sc is None or sc.belief.kind != "continuous":
+            return
+        due = self._sight_due.get(agent.id, -1.0)
+        if self.now < due:
+            return
+        self._sight_due[agent.id] = self.now + SIGHT_EVERY_S
+        tree = self._sight_rocks()  # None: no rock known, all clear
+        reach = agent.radius + SIGHT_MARGIN
+        here = (agent.pos.x, agent.pos.y)
+        far = 0
+        for j in range(1, len(wps)):
+            p = wps[j]
+            if agent.pos.dist(p) > SIGHT_RANGE:
+                break
+            line = shapely.LineString([here, (p.x, p.y)])
+            if tree is not None and len(tree.query(line, predicate="dwithin", distance=reach)):
+                break
+            far = j
+        if far:
+            del wps[:far]
+
+    def _sight_rocks(self):
+        sc = self.scenario
+        b = sc.belief
+        key = (b.generation, len(b.obstacles), round(self.now * 2))  # drifting rocks: every 0.5 s
+        if self._sight_tree is None or self._sight_tree[0] != key:
+            from swarmpathfinding.core.belief import planning_polygon
+
+            polys = [planning_polygon(rec, self.now) for rec in b.obstacles.values() if len(rec.vertices) >= 3]
+            self._sight_tree = (key, shapely.STRtree(polys) if polys else None)
+        return self._sight_tree[1]
 
     def _corner_speed(self, pos: Vec2, wps: list[Vec2]) -> float:
         """Speed a ship may still have at waypoint wps[0]: full speed for a
