@@ -48,8 +48,11 @@ from swarmpathfinding.core.geom import Vec2
 from swarmpathfinding.core.protocols import BasePathfinder, EmptyDebugLayer
 from swarmpathfinding.core.registry import register
 from swarmpathfinding.core.results import Budget, PathResult
+from swarmpathfinding.sim.portal import _threads
 
-CLEAR = 0.15  # clearance beyond the ship radius
+MARGIN = 0.03  # rocks are grown by the ship radius + this: any gap wider is open
+COMFORT = 0.24  # gaps with less free width than this are tight: open, but cost extra
+SQUEEZE = 4.0  # extra cost (distance units) of a gap with no room to spare, less for roomier ones
 BORDER_STEP = 8.0  # spacing of the border sites
 REBUILD_S = 0.5  # drifting rocks: rebuild the graph at least this often
 DIRECT = 30.0  # a goal this close in a clear straight line needs no gaps
@@ -87,7 +90,7 @@ class Gap:
 
 def _rock_shapes(belief: BeliefMap, radius: float, now: float):
     """(ids, shapes, velocities, signatures) of every remembered rock at `now`,
-    grown by the ship radius + CLEAR (and by its age uncertainty).
+    grown by the ship radius + MARGIN (and by its age uncertainty).
 
     The grown outline of a record is cached and only translated along its
     drift at later times, so a rebuild does not re-buffer a hundred polygons.
@@ -106,7 +109,7 @@ def _rock_shapes(belief: BeliefMap, radius: float, now: float):
         sig = (round(rec.position.x - vx * t0, 3), round(rec.position.y - vy * t0, 3), vx, vy, len(rec.vertices))
         hit = cache.get(rec.id)
         if hit is None or hit[0] != sig or hit[1] != radius:
-            base = planning_polygon(rec, t0, coast=False).buffer(radius + CLEAR, quad_segs=2)
+            base = planning_polygon(rec, t0, coast=False).buffer(radius + MARGIN, quad_segs=2)
             hit = (sig, radius, base, t0)
             cache[rec.id] = hit
         base, t_ref = hit[2], hit[3]
@@ -273,7 +276,7 @@ class GapGraph:
 
     def line_clear(self, a: np.ndarray, b: np.ndarray) -> bool:
         """Can a ship fly straight from a to b without touching a remembered
-        rock? Tested against the rocks grown by the ship radius only (the CLEAR
+        rock? Tested against the rocks grown by the ship radius only (the MARGIN
         margin is shaved off again), so a ship that has drifted into a rock's
         margin, or a goal parked close to a rock, still counts as clear."""
         if self.tree is None:
@@ -282,10 +285,10 @@ class GapGraph:
         return not any(self.core(int(i)).intersects(line) for i in self.tree.query(line, predicate="intersects"))
 
     def core(self, i: int):
-        """Rock i grown by the ship radius only (its CLEAR margin shaved off)."""
+        """Rock i grown by a little less than the ship radius (MARGIN shaved off, and 0.05)."""
         hit = self._cores.get(i)
         if hit is None:
-            hit = self._cores[i] = self.shapes[i].buffer(-(CLEAR + 0.05), quad_segs=1)
+            hit = self._cores[i] = self.shapes[i].buffer(-(MARGIN + 0.05), quad_segs=1)
         return hit
 
     def crossable(self, face: int, g: int, g2: int) -> bool:
@@ -332,7 +335,7 @@ class GapGraph:
                     free = seg.difference(shapely.union_all(others))
                     pieces = [p for p in getattr(free, "geoms", [free]) if not p.is_empty]
                     piece = max(pieces, key=lambda p: p.length) if pieces else None
-                    if piece is None or piece.length < 2 * CLEAR:
+                    if piece is None or piece.length < 0.02:
                         gap.p = gap.q = None
                         gap.width = 0.0
                         return False
@@ -343,6 +346,14 @@ class GapGraph:
                     gap.p, gap.q = p, q
                     gap.width = min(gap.width, float(piece.length))
         return True
+
+    def squeeze(self, g: int) -> float:
+        """Extra cost of passing gap g: SQUEEZE for a gap the ship only just
+        fits through, falling to 0 at COMFORT free width. Tight gaps stay
+        open, so a ship still squeezes through when the way round is long, and
+        takes a roomier gap when the detour is short."""
+        w = self.gaps[g].width
+        return SQUEEZE * (1.0 - w / COMFORT) if w < COMFORT else 0.0
 
     def width_at(self, g: int, t: float) -> float:
         """Predicted width when a ship gets there at time t (rocks drift)."""
@@ -369,7 +380,7 @@ class GapGraph:
 
 def lanes(width: float) -> int:
     """Ships that fit side by side through a gap. `width` is the free width
-    left once both rocks are grown by a ship radius (+ CLEAR), so one ship
+    left once both rocks are grown by a ship radius (+ MARGIN), so one ship
     fits in any open gap and each further LANE of width fits another."""
     return 1 + int(width / LANE)
 
@@ -436,6 +447,7 @@ class GoalField:
 
     def __init__(self, graph: GapGraph, goal: np.ndarray, fg: int):
         self.graph = graph
+        self.goal = goal
         self.togo: dict[int, float] = {}  # tentative until settled
         self.nxt: dict[int, int] = {}  # gap -> next gap towards the goal (GOAL: straight to it)
         self.at: dict[int, np.ndarray] = {}  # where the route crosses the gap
@@ -446,7 +458,7 @@ class GoalField:
         for g in graph.face_gaps[fg]:
             if graph.passable(g):
                 pt = _closest(graph.gaps[g], goal)
-                c = float(np.linalg.norm(goal - pt))
+                c = float(np.linalg.norm(goal - pt)) + graph.squeeze(g)
                 if c < self.togo.get(g, math.inf):
                     self.togo[g], self.nxt[g], self.at[g], self.exit[g] = c, GOAL, pt, fg
                     heapq.heappush(self.heap, (c, g))
@@ -473,9 +485,24 @@ class GoalField:
                     if not graph.crossable(face, g2, g):
                         continue
                     pt2 = _closest(graph.gaps[g2], at)
-                    c2 = c + float(np.linalg.norm(pt2 - at))
+                    c2 = c + float(np.linalg.norm(pt2 - at)) + graph.squeeze(g2)
+                    nxt = g
+                    # Any-angle (as in Theta*): if a straight line from g2 to the
+                    # point after g still threads g, go there directly. Without
+                    # this, a long rock-to-border gap's crossing point, fixed for
+                    # its own successor, bent every route through it and made a
+                    # tight opening look 50% further than it is.
+                    j = self.nxt[g]
+                    target = self.goal if j == GOAL else self.at[j]
+                    pj = _closest(graph.gaps[g2], target)
+                    gap = graph.gaps[g]
+                    if _threads(pj, target, gap.p, gap.q, 0.05):
+                        cj = (0.0 if j == GOAL else self.togo[j]) + float(np.linalg.norm(target - pj))
+                        cj += graph.squeeze(g) + graph.squeeze(g2)
+                        if cj < c2:
+                            c2, pt2 = cj, pj
                     if c2 < self.togo.get(g2, math.inf) - 1e-9:
-                        self.togo[g2], self.nxt[g2], self.at[g2], self.exit[g2] = c2, g, pt2, face
+                        self.togo[g2], self.nxt[g2], self.at[g2], self.exit[g2] = c2, nxt, pt2, face
                         heapq.heappush(self.heap, (c2, g2))
         self.expanded += n
         return n
@@ -570,7 +597,7 @@ class GapGraphPlanner(BasePathfinder):
         expansions = 0
         firsts: list[tuple[int, int]] = []  # (gap, the start triangle it leaves)
         for attempt in range(2):
-            start_faces = [fs] if attempt == 0 else graph.faces_near(s, self.agent_radius + CLEAR + 0.5)
+            start_faces = [fs] if attempt == 0 else graph.faces_near(s, self.agent_radius + MARGIN + 0.6)
             firsts = [(g, f0) for f0 in start_faces for g in graph.face_gaps[f0] if graph.passable(g)]
             expansions += field.settle({g for g, _ in firsts})
             firsts = [(g, f0) for g, f0 in firsts if g in field.togo]
@@ -610,7 +637,7 @@ class GapGraphPlanner(BasePathfinder):
         for g, f0 in firsts:
             pt = _closest(graph.gaps[g], s)
             d = float(np.linalg.norm(pt - s))
-            c = d + jam(g, d)
+            c = d + jam(g, d) + graph.squeeze(g)
             if c < cost.get(g, math.inf):
                 cost[g], parent[g], came[g], at[g] = c, -2, f0, pt
                 heapq.heappush(heap, (c + togo[g], c, g))
@@ -632,7 +659,7 @@ class GapGraphPlanner(BasePathfinder):
                         continue
                     pt2 = _closest(graph.gaps[g2], at[g])
                     step = float(np.linalg.norm(pt2 - at[g]))
-                    c2 = c + step + jam(g2, c + step)
+                    c2 = c + step + jam(g2, c + step) + graph.squeeze(g2)
                     if c2 < cost.get(g2, math.inf) - 1e-9:
                         cost[g2], parent[g2], came[g2], at[g2] = c2, g, face, pt2
                         heapq.heappush(heap, (c2 + togo[g2], c2, g2))
