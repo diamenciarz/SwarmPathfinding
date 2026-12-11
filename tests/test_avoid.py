@@ -252,12 +252,10 @@ def test_car_rollouts_offer_reverse():
     assert len(dbg.fan) == 2 * 9 + 2 + 3
 
 
-def test_gap_table_survives_rebuilds():
+def test_goal_fields_are_reused():
     cfg = SimConfig(world_kind="continuous", map_kind="asteroids", n_agents=12, groups=2, seed=2,
                     planner="gap_graph", chassis="omni", avoidance="orca", check_every_s=1.0, fow=True)
     sim = Simulation(cfg)
     sim.run(max_time=15.0)
-    tables = sim.scenario.belief.derived.get("gap_tables")
-    assert tables and all(isinstance(k, tuple) for t in tables.values() for k in t)
     pl = sim.planner
     assert pl.table_hits / max(1, pl.table_hits + pl.table_misses) > 0.3

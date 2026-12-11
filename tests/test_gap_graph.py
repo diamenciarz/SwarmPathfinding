@@ -62,13 +62,6 @@ def test_closed_gap_is_not_used_and_graph_is_lazy():
         assert path.intersection(box(19, 8.5, 21, 11.5)).length < 1e-6
 
 
-def test_horizon_truncates_far_goals():
-    belief = _belief([(box(10, 8, 12, 12), (0, 0)), (box(25, 2, 27, 6), (0, 0))])
-    near = GapGraphPlanner(horizon=8.0).plan(belief, [Vec2(2, 10)], Vec2(38, 10), Budget(now=0.0))
-    assert near.success and near.extra["truncated"]
-    assert near.path[-1] == Vec2(38, 10)  # then straight at the goal
-
-
 def test_drifting_rocks_closing_gap_is_avoided():
     # two rocks drifting towards each other close the gap between them in ~2 s
     rocks = [(box(18, 2, 22, 9.0), (0, 1.5)), (box(18, 11.0, 22, 18), (0, -1.5))]
@@ -142,8 +135,7 @@ def test_rebuild_inherits_measured_gaps():
     first = gap_graph(belief, 0.35, 0.0)
     GapGraphPlanner(horizon=100.0).plan(belief, [Vec2(5, 3)], Vec2(35, 3), Budget(now=0.0))
     assert any(g.built for g in first.gaps)
-    second = gap_graph(belief, 0.35, 5.0)  # next scheduled rebuild, nothing moved
-    assert second is not first
+    second = GapGraph(belief, 0.35, 5.0, first)  # a rebuild where nothing moved
     assert second.inherited > 0
     for g in second.gaps:
         if g.built and g.p is not None:
@@ -195,21 +187,6 @@ def test_funnel_fractions_find_the_taut_crossings():
     assert funnel_fractions(s, above, g, 0.0, 1.0)[0] == 0.0
 
 
-def test_shared_route_broken_by_a_new_rock_is_dropped():
-    rocks = _wall_with_gap()
-    old = _belief(rocks)
-    planner = GapGraphPlanner(horizon=100.0)
-    planner.plan(old, [Vec2(5, 2)], Vec2(35, 3), Budget(now=0.0))
-    remembered = dict(old.derived["gap_tables"])
-    # a wall placed right in the opening: the remembered route now runs into it
-    belief = _belief(rocks + [(box(19, 8.9, 21, 11.1), (0, 0))])
-    belief.derived["gap_tables"] = remembered
-    res = planner.plan(belief, [Vec2(5, 4)], Vec2(35, 3), Budget(now=0.0))
-    if res.success:
-        path = LineString([(p.x, p.y) for p in res.path])
-        assert path.intersection(box(19, 8.9, 21, 11.1)).length < 1e-6
-
-
 def test_ships_head_for_the_farthest_path_point_in_view():
     sim = Simulation(SimConfig(world_kind="continuous", map_kind="polygons", n_agents=1, seed=1, planner="weighted_a_star"))
     sim.step(1 / 30, sync_plans=True)
@@ -220,3 +197,52 @@ def test_ships_head_for_the_farthest_path_point_in_view():
     wps = [agent.pos + Vec2(0.5 * k, 0.0) for k in range(1, 8)]
     sim._skip_in_sight(agent, wps)
     assert len(wps) == 1 and wps[0] == agent.pos + Vec2(3.5, 0.0)
+
+
+def test_goal_field_is_shared_and_optimal():
+    belief = _belief([(box(10, 8, 12, 12), (0, 0)), (box(25, 2, 27, 6), (0, 0)), (box(18, 12, 20, 18), (0, 0)),
+                      (box(30, 9, 33, 13), (0, 0))])
+    planner = GapGraphPlanner(horizon=0.0)  # no straight-line shortcut: always use the field
+    first = planner.plan(belief, [Vec2(2, 10)], Vec2(38, 10), Budget(now=0.0))
+    second = planner.plan(belief, [Vec2(2.5, 10.5)], Vec2(38, 10), Budget(now=0.0))
+    assert first.success and second.success
+    assert first.extra["expanded_now"] > 0 and second.extra.get("table_hit")  # reused, nothing expanded
+    assert second.extra["field"] is first.extra["field"]
+    # the field route is within a few % of the true shortest path (visibility graph)
+    ensure_builtin_planners()
+    best = create_planner("visibility_graph").plan(belief, [Vec2(2, 10)], Vec2(38, 10), Budget(now=0.0))
+    taut = _taut_length(first, Vec2(2, 10), Vec2(38, 10))
+    assert taut < best.cost * 1.05
+
+
+def _taut_length(res, s, g):
+    ends = [(np.asarray(p), np.asarray(q)) for p, q, *_ in res.extra["portals"]]
+    s, g = np.array([s.x, s.y]), np.array([g.x, g.y])
+    u = funnel_fractions(s, ends, g, 0.0, 1.0)
+    pts = [s] + [p + (q - p) * uu for (p, q), uu in zip(ends, u)] + [g]
+    return sum(float(np.linalg.norm(b - a)) for a, b in zip(pts, pts[1:]))
+
+
+def test_new_rock_on_the_highway_is_routed_round():
+    rocks = _wall_with_gap()
+    belief = _belief(rocks)
+    planner = GapGraphPlanner(horizon=0.0)
+    planner.plan(belief, [Vec2(5, 2)], Vec2(35, 3), Budget(now=0.0))
+    # a wall placed right in the opening: the old field must not be reused
+    c = box(19, 8.9, 21, 11.1)
+    verts = tuple(Vec2(x, y) for x, y in list(c.exterior.coords)[:-1])
+    belief.observe_obstacle(ObstacleRecord("plug", verts, Vec2(20, 10), Vec2(0, 0), 1.0))
+    res = planner.plan(belief, [Vec2(5, 4)], Vec2(35, 3), Budget(now=1.0))
+    if res.success:
+        path = LineString([(p.x, p.y) for p in res.path])
+        assert path.intersection(c).length < 1e-6
+
+
+def test_ships_one_behind_another_do_not_wait():
+    from swarmpathfinding.planners.gap_graph import HEADWAY, gap_delay, lanes
+
+    assert lanes(0.1) == 1 and lanes(1.3) == 2 and lanes(2.5) == 3
+    assert gap_delay([0.0, 1.0, 2.0], 3.0, 1) == 0.0  # a column: one at a time
+    assert gap_delay([3.0, 3.0], 3.0, 2) > 0.0  # three abreast through two lanes
+    assert gap_delay([3.0], 3.0, 2) == 0.0
+    assert abs(gap_delay([3.0, 3.0, 3.0], 3.0, 1) - 3 * HEADWAY) < 1e-9

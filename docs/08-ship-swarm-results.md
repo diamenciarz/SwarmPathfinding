@@ -246,3 +246,33 @@ Causes and fixes:
 | omni, polygons | 10.0 s | 6.2 s |
 | omni, asteroids | 12.8 s | 6.2 s |
 | car, polygons | 7.7 s | 6.8 s |
+
+## Goal fields replace the next-gap table; queue-based gap capacity (2026-12-11)
+
+**Why:** once the shared next-gap table filled up, planned routes ran 1.3 to 1.6 times the shortest route. A ship's search stopped at the first gap it found in the table and followed "the rest of someone else's route". Nothing checked that the remembered route was still the best one from there.
+
+**Goal field.** Each goal now gets one shared field: a backward Dijkstra from the goal's triangle over the gaps.
+- It stores the exact cost to go from every gap it has settled, and which gap comes next.
+- It grows only as far as some ship needs it, and resumes when a ship starts beyond it (like Silver's Reverse Resumable A*).
+- A ship runs A* with that cost to go as its heuristic. Without traffic the heuristic is exact, so the search just walks down the field, one step per gap on the route. A crowded gap adds cost, so the ship leaves the "highway" exactly where a way round becomes cheaper, and nowhere else.
+- The areas are the triangles of the planar gap graph, and a field's settled gaps are the optimal connections from every area to the goal's area.
+- Fields belong to the graph. When a rock is discovered or forgotten, the graph is rebuilt and the fields go with it, so a route that new information made worse is never reused. A field of still rocks is no longer rebuilt every 0.5 s; only drifting rocks trigger timed rebuilds.
+- Bug found while building it: a route may not touch a gap and turn back into the same triangle. Allowing that stranded 6 of 8 cars on one seed.
+
+**Gap capacity as a queue.**
+- A gap has `1 + free width / 1.2` lanes, where the free width is what is left after both rocks are grown by a ship radius. Any open gap fits one ship.
+- Each ship holds a lane for one headway (1.2 / cruise speed, about 0.2 s).
+- A ship's extra cost is the time it would wait behind the ships booked before it, converted to distance. Ships in a column never wait. Only ships that arrive together, beyond the lane count, do.
+
+Results (cars, fog, no avoidance, 8 ships):
+
+| | gap graph | weighted A* |
+|---|---|---|
+| no wall, polygons, 4 seeds: home / mean trip | 32/32, 7.1 s | 32/32, 6.8 s |
+| no wall, asteroids, 4 seeds | 32/32, 8.4 s | 32/32, 6.3 s |
+| wall across the route, polygons, 3 seeds | 24/24 | 20/24 |
+| wall across the route, asteroids, 3 seeds | 21/24 | 21/24 |
+
+With rollout avoidance on 66 omni ships, 57 got home (55 before) and flew 1.18 times the straight-line distance (1.22 before).
+
+Planned routes now match the visibility graph's to within a few percent. The exception is a gap narrower than a ship plus 2 × 0.15 clearance, which the gap graph treats as closed and the visibility graph squeezes through. There, routes can be about 15% longer. Asteroid seed 3 (drifting rocks) is still slower than A*, 17 s against 11 s. That case is left for when dynamic rocks are tested.
