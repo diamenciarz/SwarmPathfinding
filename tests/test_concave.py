@@ -133,3 +133,87 @@ def test_ships_reach_goals_deep_in_caves():
                     density=0.15)
     sim = Simulation(cfg)
     assert sim.run(max_time=90.0)  # one ship froze in a tunnel bend here before the stall rule
+
+
+# ---------------------------------------------------------------- step 2: gap graph pockets
+
+
+def _concave_belief(polys, w=96, h=64):
+    b = BeliefMap.unknown_grid(w, h)
+    b.kind = "continuous"
+    for k, poly in enumerate(polys):
+        verts = tuple(Vec2(x, y) for x, y in list(poly.exterior.coords)[:-1])
+        c = poly.centroid
+        b.observe_obstacle(ObstacleRecord(f"r{k}", verts, Vec2(c.x, c.y), Vec2(0.0, 0.0), 0.0))
+    return b
+
+
+def _route_clear(path, polys, slack=0.15):
+    from shapely.geometry import LineString
+
+    line = LineString([(p.x, p.y) for p in path])
+    return not any(line.intersects(p.buffer(-slack)) for p in polys)
+
+
+def _placed(shape_fn, x=50.0, y=32.0):
+    from shapely.affinity import translate
+
+    geom, (ix, iy) = shape_fn()
+    parts = geom if isinstance(geom, list) else [geom]
+    return [translate(p, x, y) for p in parts], Vec2(ix + x, iy + y)
+
+
+def test_gap_graph_routes_into_bays_and_tunnels_without_cutting_rock():
+    from swarmpathfinding.core.results import Budget
+    from swarmpathfinding.planners.gap_graph import GapGraphPlanner
+
+    for shape_fn, start in ((_u_rock, (20.0, 32.0)), (_s_rock, (50.0, 58.0)), (_cave_rock, (8.0, 32.0)), (_tunnelled_giant, (8.0, 10.0))):
+        polys, goal = _placed(shape_fn)
+        res = GapGraphPlanner(horizon=1000.0).plan(_concave_belief(polys), [Vec2(*start)], goal, Budget(now=0.0))
+        assert res.success, shape_fn.__name__
+        assert res.path[-1] == goal
+        assert _route_clear(res.path, polys), shape_fn.__name__  # the old one-site-per-rock graph cut through all but the U
+        assert any(k for k in (res.extra["graph"].gaps[g].kind for g in res.extra["chain"]))  # it used the pocket mesh
+
+
+def test_pockets_have_mouths_and_overlapping_hulls_share_one_cluster():
+    from swarmpathfinding.planners.gap_graph import MOUTH, POCKET, GapGraph
+
+    polys, _ = _placed(_tunnelled_giant)
+    graph = GapGraph(_concave_belief(polys), 0.35, 0.0)
+    kinds = [g.kind for g in graph.gaps]
+    assert kinds.count(MOUTH) >= 2 and kinds.count(POCKET) > 0  # the tunnel opens on both sides
+    assert graph.shapes[0] is graph.shapes[1] or graph.shapes[0].equals(graph.shapes[1])  # one hull for both halves
+    # mouth gaps also belong to Delaunay triangles outside the hull
+    assert all(any(f < graph.n_tri for f in g.faces) for g in graph.gaps if g.kind == MOUTH)
+
+
+def test_convex_fields_build_no_pockets():
+    from swarmpathfinding.planners.gap_graph import GapGraph
+
+    sc = make_scenario(world_kind="continuous", map_kind="asteroids", n_agents=4, seed=5, fow=False)
+    graph = GapGraph(sc.belief, 0.35, 0.0)
+    assert not graph.pocket_tris and graph.n_tri == len(graph.faces)
+    assert all(s is o for s, o in zip(graph.shapes, graph.solids))
+
+
+def test_gap_graph_ships_reach_goals_in_caves():
+    cfg = SimConfig(world_kind="continuous", map_kind="caves", n_agents=12, groups=4, seed=2, planner="gap_graph",
+                    chassis="omni", avoidance="rollout", fow=True, vision="cone", vision_radius=10.0, check_every_s=1.0,
+                    density=0.06)
+    sim = Simulation(cfg)
+    assert sim.run(max_time=90.0)
+
+
+def test_pocket_overlay_draws():
+    import pygame
+
+    from swarmpathfinding.core.results import Budget
+    from swarmpathfinding.planners.gap_graph import GapGraphPlanner
+    from swarmpathfinding.viz.camera import Camera
+
+    polys, goal = _placed(_cave_rock)
+    res = GapGraphPlanner(horizon=1000.0).plan(_concave_belief(polys), [Vec2(8.0, 32.0)], goal, Budget(now=0.0))
+    pygame.init()
+    surf = pygame.Surface((800, 600))
+    GapGraphPlanner.draw_overlay(surf, Camera(zoom=8.0, viewport=pygame.Rect(0, 0, 800, 600)), res)
