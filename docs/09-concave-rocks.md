@@ -83,16 +83,31 @@ Inside a pocket, the triangle edges crossed become portals for the existing `Por
 
 ## Fog, moving rocks, tunnels: open points
 
-- **What does the fleet know about a huge asteroid's inside?** Today a sighting stores the whole outline. That is fine for U and S rocks. For tunnel networks, the game must decide whether seeing the outside reveals the tunnels. If it does not, unknown interior counts as rock until seen, and pockets grow as ships look in. **Question for Stan.**
+- **Tunnels are discovered under fog (Stan, 2026-12-12).** Spotting an asteroid does not reveal its tunnels: ships have to look into them. The team remembers the last state it saw, even after a tunnel changes out of sight. The model this needs is described in *Fog model for tunnels* below.
 - **One-lane tunnels with two-way traffic** can deadlock. The traffic queue already handles one direction. The tunnel needs a direction lock: ships wait at the mouth while the tunnel is booked the other way.
 - **Cars in dead-end tunnels** cannot turn round. They must reverse out (already supported) or the pocket mesh must flag spots too narrow to turn in. Turning-circle-aware waypoints are already on the open list.
 - **Rotation:** pockets move rigidly with drift. Spinning asteroids would need the rock-frame mesh to be rotated per query. That is cheap, but not planned, because rocks only move in straight lines.
+
+## Fog model for tunnels
+
+Stan's rule: spotting an asteroid reveals its outside, not its tunnels. Tunnels are found by looking in. The fleet remembers the last state it saw, even if the tunnel has changed since.
+
+**Belief of one body = its hull, minus the free space seen inside it.**
+
+- **First sighting:** the fleet learns the body's outer outline, meaning the hull and the mouths it can see from outside. Everything inside the hull that nobody has looked at counts as **unknown, treated as rock**. Then no route ever goes through an unseen tunnel. This is the safe side, because a wrong guess inside a giant asteroid costs a long dead end.
+- **Looking in:** each time a ship's vision reaches inside the hull, the seen free area is added to the body's **seen-free** region. Rock pieces seen are added too. Both are kept in the rock frame, so a drifting body keeps its memory. Vision already clips by per-piece shadows, so a ship looking down a tunnel sees as far as the first bend.
+- **Pocket** = seen-free region inside the hull, minus known rock, grown by the ship radius. It is meshed again only when the body's memory changes. That happens rarely: when a ship sees new tunnel, or sees that a tunnel changed. It costs about 0.5 ms per change.
+- **Frontiers:** where the seen-free region meets unknown inside the hull, the pocket gets a **frontier edge**. A goal placed in unknown space inside an asteroid is planned to the nearest frontier that leads towards it, with an estimated cost behind it, like a mouth with a guess. The ships then explore as they fly, and the route is fixed once the tunnel is seen. A goal deep in unknown rock with no frontier gets "no known way in", and the lab shows that clearly.
+- **Changes out of sight:** if a tunnel collapses or opens while nobody watches, the memory keeps the old state. The fleet plans on it, finds out on arrival, updates the region, and replans. This is the same discrepancy rule as rocks today (only a sighting that differs from memory bumps the map), so seeing an unchanged tunnel costs nothing.
+- **Shared memory:** the regions live in the fleet belief like rock records, so one scout's look into a tunnel helps every group.
+
+The lab debug view gets one more layer: unknown parts of a hull hatched, the seen-free area tinted, and frontiers drawn dotted.
 
 ## Build order (proposed)
 
 1. **Concave rocks in the sim:** compound bodies of convex pieces in physics, avoidance and vision. New `caves` map: an asteroid field plus U, S, cave and tunnelled-giant rocks, seed-synced, with goals inside. Fix `utrap` to put the goal in the pocket. Test: ships reach the goal with weighted A*.
 2. **Gap graph pockets:** hull sites, pocket meshes, mouths as gaps, goal fields and portal steering through pockets, lab overlays.
-3. **Tunnels:** multi-mouth pockets, shortcut edges, a one-lane direction lock, through-tunnel giants in the generator.
+3. **Tunnels under fog:** per-body seen-free memory, frontier edges, multi-mouth pockets as shortcut edges, a one-lane direction lock, through-tunnel giants in the generator, and an editor action to change a tunnel (collapse or open it) so the remembered state can be tested.
 4. **Benchmark:** a "reach inside" experiment comparing gap_graph+pockets with weighted A*, for both chassis, with drift and fog, plus a docs/10 write-up.
 
 ## References
