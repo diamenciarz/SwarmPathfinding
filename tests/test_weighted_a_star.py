@@ -47,7 +47,8 @@ def test_weight_bounds_cost_and_cuts_expansions():
 def test_continuous_avoids_known_obstacles():
     sc = make_scenario(world_kind="continuous", map_kind="utrap", n_agents=1, seed=2, fow=False)
     planner = create_planner("weighted_a_star")
-    start, goal = sc.agents[0].pos, sc.goal
+    goal = sc.goal  # deep in the trap's pocket, which opens to -x
+    start = Vec2(sc.world.width - 3.0, goal.y)  # behind the trap's back wall
     assert not sc.world.line_of_sight(start, goal)  # a straight shot would hit the trap
     r = planner.plan(sc.belief, [start], goal)
     assert r.success

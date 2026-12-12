@@ -355,7 +355,7 @@ class LiveApp:
         self.panel.get("rollout_s").visible = vals["avoidance"] == "rollout" and not grid
         self.panel.get("density").visible = vals["map_kind"] in DENSITY_MAPS
         self.panel.get("chassis").enabled = not grid
-        rocks = not grid and vals["map_kind"] == "asteroids"
+        rocks = not grid and vals["map_kind"] in ("asteroids", "caves")
         self.panel.get("asteroid_speed").visible = rocks
         self.panel.get("moving_frac").visible = rocks
         self.panel.get("starts").enabled = int(vals["groups"]) <= 1
@@ -838,11 +838,11 @@ def _busy_map_defaults(form) -> None:
     every step would replan non-stop, so switch to staggered checks."""
     vals = form.values()
     check = form.get("check_every_s")
-    if vals.get("map_kind") == "asteroids" and check.value == 0.0:
+    if vals.get("map_kind") in ("asteroids", "caves") and check.value == 0.0:
         check.value = 1.0
 
 
-DENSITY_MAPS = {"bernoulli", "clustered", "open", "polygons", "sparse", "clutter", "asteroids"}
+DENSITY_MAPS = {"bernoulli", "clustered", "open", "polygons", "sparse", "clutter", "asteroids", "caves"}
 
 
 def _planner_class(name: str):
