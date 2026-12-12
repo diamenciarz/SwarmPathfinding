@@ -335,3 +335,30 @@ Rollout avoidance was about 40% of a frame. It now makes exactly the same choice
 | 100 omni ships | 26.7 / 55.0 ms | 11.7 / 39.5 ms |
 
 A test compares the batched step against a plain per-ship loop with no culling.
+
+## Plan locally, go straight through open space, reuse routes (2026-12-12)
+
+Stan's asks: the gap graph should not work out gaps over space the fleet has not seen, where a straight line is just as good; weighted A* should get fleet reuse; and when new information arrives, only the part of a route it touches should be planned again, because unseen or unchanged parts of the map cannot have changed.
+
+**Gap graph.** The goal field (a backward Dijkstra from the goal, grown until it reached the ship) is replaced by a forward A* over the gaps from the ship. Its heuristic is the straight distance to the goal, or a highway's exact cost to go. It stops at the first gap from which the goal is in clear straight view, so open and unseen space costs nothing. Routes found without traffic become **highways** for that goal: a later ship joins one as soon as joining is within 10% of a lower bound on any route (`JOIN_SLACK`). When the graph is rebuilt (a rock found, or drift every 0.5 s), highways are carried over and re-measured. Where a new rock cut one, the part beyond the cut is kept. The straight-line shortcut now works at any distance (it stopped at 30 units before). Traffic bookings use the search's own distances, so ships compare arrival times on the same scale. The overlay no longer draws triangulation edges that no search has looked at, and white rings mark the gaps this ship's search looked at.
+
+**Weighted A\*** (continuous worlds only; the textbook A*, Dijkstra and greedy planners are unchanged):
+- There is no search at all when the straight line to the goal is clear.
+- The search stops once the goal is in clear straight view from the cell it expands. This is checked after 1, 8 and 16 expansions, then every 32.
+- **Fleet routes:** every route found is shared per goal, and a later search that touches any of its cells follows it from there. The corner cells beside diagonal steps are included, so a search cannot slip between them.
+- **Repair:** when the planning grid changes, route cells within 2 cells of a change are cut. Only the part after the last cut is kept, and a ship that has to go round the new rock rejoins it there.
+
+40 omni ships, rollout avoidance, cone vision 10, fog, 2 groups, asteroids at density 0.12, seeds 1-4. Gap-graph "expansions" are gaps settled before and gaps searched after.
+
+| | plan ms / frame | p95 | expansions per run | arrived | mean trip s |
+|---|---|---|---|---|---|
+| gap graph, still rocks | 0.93 → 0.55 | 6.6 → 3.4 | 3561 → 667 | 159 → 160 of 160 | 15.5 → 15.3 |
+| gap graph, drifting rocks | 2.10 → 1.08 | 14.1 → 6.5 | 6016 → 1219 | 160 → 160 | 15.3 → 15.5 |
+| weighted A*, still rocks | 0.31 → 0.23 | 1.9 → 1.4 | 29629 → 5396 | 159 → 159 | 16.7 → 16.2 |
+| weighted A*, drifting rocks | 0.65 → 0.51 | 3.5 → 2.6 | 78426 → 26874 | 160 → 160 | 14.1 → 14.4 |
+
+Stan's lab setup (8 kinematic ships, circle vision 6, density 0.15, no avoidance, seeds 1-4):
+- Gap graph expansions went from 583 to 67 (still rocks) and from 342 to 42 (drifting).
+- Weighted A* expansions went from 4881 to 571 and from 2050 to 419.
+
+Trip times are the same within noise. On 8 drifting seeds, one gap-graph ship on seed 3 sat for 30 s under a rock corner next to the map border before it got through. It was a steering and avoidance stall on a valid route, and the old planner had stragglers on other seeds (seeds 2 and 6). The gap graph's remaining planning cost is mostly the graph rebuild itself.
