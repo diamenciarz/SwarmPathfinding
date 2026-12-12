@@ -13,17 +13,18 @@ edges are gaps too, so routes lead into bays and down tunnels
    sites is a **gap**: the free part of that edge once the two grown shapes
    are cut away. Its identity is the pair of site ids, which survives the
    rocks drifting, so it can be cached and tracked.
-3. **Goal fields** ("highways"): for each goal, a backward Dijkstra from the
-   goal's triangle over the gaps gives the exact cost to go from every gap it
-   settles, and the next gap towards the goal. It is shared by every ship and
-   group heading there, grown only as far as some ship needs it, and resumed
-   when a ship starts beyond it. A ship then just walks down the field: no
-   search when it starts on settled ground, and every route is optimal for
-   the map the fleet knows. A gap that is closed (the shapes touch) or
-   blocked by a third rock (checked lazily) is skipped. The fields live on
-   the graph, which is rebuilt when a rock is found or forgotten (and every
-   REBUILD_S while rocks drift), so routes made worse by new information are
-   never reused.
+3. **Local search, straight lines, highways**: a ship searches forward over
+   the gaps from where it is (A*, straight-line distance to the goal as h)
+   and stops at the first gap from which the goal is in clear straight view.
+   Open or unseen space has nothing the fleet knows of in it, so there the
+   route is that straight line and no gaps are measured. A route found
+   without traffic is optimal for the known map and becomes a **highway**
+   (per goal, shared by every ship and group heading there, see GoalField):
+   a later ship that reaches it joins it without searching further. When the
+   graph is rebuilt (a rock found, or drift every REBUILD_S), the highways
+   are carried over and re-measured; where new information cut one, the part
+   beyond the cut is kept, since nothing changed there. A gap that is closed
+   (the shapes touch) or blocked by a third rock (checked lazily) is skipped.
 4. **Traffic**: while walking down the field, a gap costs extra only when more
    ships are due through it at about the same time than it has lanes, so a
    few ships take the shortest gap however narrow, and a crowd spreads by gap
@@ -60,7 +61,7 @@ COMFORT = 0.24  # gaps with less free width than this are tight: open, but cost 
 SQUEEZE = 4.0  # extra cost (distance units) of a gap with no room to spare, less for roomier ones
 BORDER_STEP = 8.0  # spacing of the border sites
 REBUILD_S = 0.5  # drifting rocks: rebuild the graph at least this often
-DIRECT = 30.0  # a goal this close in a clear straight line needs no gaps
+DIRECT = math.inf  # a goal this close in a clear straight line needs no gaps (any distance)
 CRUISE = 6.0  # ship speed used to predict when a gap is reached
 WIDE = 3.0  # drawing only: gaps this wide or wider are drawn fully green
 # Traffic: each gap is a queue with `lanes(width)` lanes, each lane passing one
@@ -71,6 +72,7 @@ LANE = 1.2  # extra free width each further ship side by side needs (2 radii + s
 HEADWAY = LANE / CRUISE  # seconds one ship occupies a lane of a gap (~0.2 s)
 TRAFFIC_WINDOW = 4.0  # bookings older than this (relative to a ship's own time) are ignored
 GOAL = -1  # node id of the goal in the search
+JOIN_SLACK = 0.1  # a ship joins a highway at once when it is within 10% of a lower bound on any route
 DELAUNAY, POCKET, MOUTH = 0, 1, 2  # Gap.kind
 
 
@@ -285,7 +287,12 @@ class GapGraph:
         self.index_of = {k: g for g, k in enumerate(self.key_of)}
         self.inherited = 0
         self._cores: dict = {}
-        self.fields: dict = {}  # goal -> GoalField, valid for this graph only
+        self.fields: dict = {}  # goal -> GoalField on this graph
+        # the previous graph's fields, carried over (re-measured) when first used
+        self.old_fields: dict = {}
+        if prev is not None:
+            self.old_fields = dict(list({**prev.old_fields, **prev.fields}.items())[-32:])
+            prev.old_fields = {}  # (so old graphs are not kept alive in a chain)
         self._split: dict = {}
         self.n_tri = len(self.faces)  # Delaunay triangles; pocket triangles come after
         if prev is not None:
@@ -476,6 +483,26 @@ class GapGraph:
             hit = self._split[key] = not self.shapes[x].intersects(LineString([self.sites[y], self.sites[z]]))
         return hit
 
+    def side_face(self, g: int, pt: np.ndarray) -> int | None:
+        """The triangle of gap g on pt's side of it."""
+        gap = self.gaps[g]
+        if gap.kind != DELAUNAY:
+            return None  # pocket and mouth gaps: carried highways stop there
+        a, b = self.sites[gap.a], self.sites[gap.b]
+        e = b - a
+        want = e[0] * (pt[1] - a[1]) - e[1] * (pt[0] - a[0])
+        for f in gap.faces:
+            if f >= self.n_tri:
+                continue
+            third = next((v for v in self.faces[f] if v not in (gap.a, gap.b)), None)
+            if third is None:
+                continue
+            o = self.sites[third]
+            side = e[0] * (o[1] - a[1]) - e[1] * (o[0] - a[0])
+            if side * want > 0:
+                return f
+        return None
+
     def faces_near(self, pt: np.ndarray, reach: float) -> list[int]:
         if self.face_tree is None:
             return []
@@ -604,12 +631,24 @@ SLIVER = 0.8  # pocket edges whose both ends are this close to the next edge's a
 _GRAPHS: dict[int, tuple[tuple, GapGraph]] = {}
 
 
+def graph_field(graph: GapGraph, goal: np.ndarray, fg: int, horizon: float) -> GoalField:
+    """The highways to `goal` on this graph: shared by every ship heading
+    there, and carried over from the previous graph when it was rebuilt."""
+    key = (round(float(goal[0]) * 2), round(float(goal[1]) * 2))
+    field = graph.fields.get(key)
+    if field is None:
+        old = graph.old_fields.pop(key, None)
+        field = old.carry(graph, fg, horizon) if old is not None else GoalField(graph, goal)
+        graph.fields[key] = field
+    return field
+
+
 def gap_graph(belief: BeliefMap, radius: float, now: float) -> GapGraph:
     """One graph shared by every planner instance and every ship.
 
     It is rebuilt when a rock is discovered or forgotten, and while any known
     rock drifts also every REBUILD_S seconds so the drift is followed (the
-    goal fields go with it). A still field keeps its graph and fields. A rock seen slightly off its
+    highways are carried over to it). A still field keeps its graph and fields. A rock seen slightly off its
     predicted track (which bumps the belief many times a second in fog) waits
     for the next scheduled rebuild: rebuilding on every bump made most frames
     that planned pay ~20 ms for a fresh graph plus re-measuring its gaps."""
@@ -625,78 +664,97 @@ def gap_graph(belief: BeliefMap, radius: float, now: float) -> GapGraph:
 
 
 class GoalField:
-    """Cost to go from each gap to one goal: a backward Dijkstra from the goal's
-    triangle over the gap graph, run only as far as ships need it and resumed
-    when a ship starts somewhere it has not reached yet (like Silver's
-    Reverse Resumable A*).
+    """Highways to one goal: routes ships have already found, stored gap by gap
+    as (exact cost to go, next gap, where the route crosses the gap).
 
-    A settled gap's cost is exact for the map as the fleet knows it, so every
-    ship that starts on or reaches the field follows an optimal route without
-    searching. The field belongs to one graph: when a rock is discovered or
-    forgotten the graph is rebuilt and the field with it, so a route that new
-    information made worse is never reused."""
+    Ships search forward from where they are (see `GapGraphPlanner._search`)
+    and stop as soon as they reach a gap on a highway, or a gap from which the
+    goal is in clear straight view. A search that met no traffic is optimal
+    for the map the fleet knows, so its route is added here, and every later
+    ship that reaches it follows it without searching further.
 
-    def __init__(self, graph: GapGraph, goal: np.ndarray, fg: int):
+    Nothing is worked out ahead of need: no gaps are measured over open or
+    unseen space, where the route is a straight line. When the graph is
+    rebuilt (a rock found, or drift), the highways are carried over: every
+    gap that still exists, is still open and still leads to the next one keeps
+    its place, re-measured; a highway cut by new information keeps the part
+    beyond the cut, because nothing there changed."""
+
+    def __init__(self, graph: GapGraph, goal: np.ndarray):
         self.graph = graph
         self.goal = goal
-        self.togo: dict[int, float] = {}  # tentative until settled
+        self.togo: dict[int, float] = {}
         self.nxt: dict[int, int] = {}  # gap -> next gap towards the goal (GOAL: straight to it)
-        self.at: dict[int, np.ndarray] = {}  # where the route crosses the gap
-        self.exit: dict[int, int] = {}  # triangle the route enters after crossing the gap
-        self.settled: set[int] = set()
-        self.heap: list[tuple[float, int]] = []
+        self.at: dict[int, np.ndarray] = {}  # where the highway crosses the gap
+        self.exit: dict[int, int] = {}  # triangle the highway enters after crossing the gap
         self.expanded = 0
-        for g in graph.face_gaps[fg]:
-            if graph.passable(g):
-                pt = _closest(graph.gaps[g], goal)
-                c = float(np.linalg.norm(goal - pt)) + graph.squeeze(g)
-                if c < self.togo.get(g, math.inf):
-                    self.togo[g], self.nxt[g], self.at[g], self.exit[g] = c, GOAL, pt, fg
-                    heapq.heappush(self.heap, (c, g))
+        self.carried = 0  # highway gaps that survived the last rebuild
 
-    def settle(self, targets: set[int]) -> int:
-        """Grow the field until every target gap is settled (or unreachable).
-        Returns how many gaps had to be expanded (0: pure reuse)."""
-        graph, n = self.graph, 0
-        todo = {g for g in targets if g not in self.settled}
-        while todo and self.heap:
-            c, g = heapq.heappop(self.heap)
-            if g in self.settled or c > self.togo.get(g, math.inf) + 1e-9:
+    @property
+    def settled(self):
+        return self.togo.keys()
+
+    def add(self, chain: list[int], ats: list[np.ndarray], exits: list[int], togo: list[float]) -> None:
+        for i, g in enumerate(chain):
+            if g in self.togo and self.togo[g] <= togo[i] + 1e-9:
                 continue
-            self.settled.add(g)
-            todo.discard(g)
-            n += 1
-            at = self.at[g]
-            for face in graph.gaps[g].faces:
-                if face == self.exit[g]:
-                    continue  # a route crosses g: it reaches g from the other triangle
-                for g2 in graph.face_gaps[face]:
-                    if g2 == g or g2 in self.settled or not graph.passable(g2):
-                        continue
-                    if not graph.crossable(face, g2, g):
-                        continue
-                    pt2 = _closest(graph.gaps[g2], at)
-                    c2 = c + float(np.linalg.norm(pt2 - at)) + graph.squeeze(g2)
-                    nxt = g
-                    # Any-angle (as in Theta*): if a straight line from g2 to the
-                    # point after g still threads g, go there directly. Without
-                    # this, a long rock-to-border gap's crossing point, fixed for
-                    # its own successor, bent every route through it and made a
-                    # tight opening look 50% further than it is.
-                    j = self.nxt[g]
-                    target = self.goal if j == GOAL else self.at[j]
-                    pj = _closest(graph.gaps[g2], target)
-                    gap = graph.gaps[g]
-                    if _threads(pj, target, gap.p, gap.q, 0.05):
-                        cj = (0.0 if j == GOAL else self.togo[j]) + float(np.linalg.norm(target - pj))
-                        cj += graph.squeeze(g) + graph.squeeze(g2)
-                        if cj < c2:
-                            c2, pt2 = cj, pj
-                    if c2 < self.togo.get(g2, math.inf) - 1e-9:
-                        self.togo[g2], self.nxt[g2], self.at[g2], self.exit[g2] = c2, nxt, pt2, face
-                        heapq.heappush(self.heap, (c2, g2))
-        self.expanded += n
-        return n
+            self.togo[g] = togo[i]
+            self.nxt[g] = chain[i + 1] if i + 1 < len(chain) else GOAL
+            self.at[g] = ats[i]
+            self.exit[g] = exits[i]
+
+    def suffix(self, g: int) -> list[int]:
+        out = [g]
+        while self.nxt[out[-1]] != GOAL and len(out) < 10_000:
+            out.append(self.nxt[out[-1]])
+        return out
+
+    def carry(self, graph: GapGraph, fg: int | None, horizon: float) -> GoalField:
+        """This field moved onto a rebuilt graph (see the class docstring)."""
+        new = GoalField(graph, self.goal)
+        old = self.graph
+        if any(rid not in graph.sig for rid in old.sig):
+            return new  # a rock was forgotten: a highway round it may no longer be the best way
+        memo: dict[int, int | None] = {}  # old gap -> new gap, or None when the highway breaks there
+
+        def walk(g: int) -> int | None:
+            if g in memo:
+                return memo[g]
+            memo[g] = None  # (guards against loops)
+            ng = graph.index_of.get(old.key_of[g])
+            if ng is None or not graph.passable(ng):
+                return None
+            j = self.nxt[g]
+            if j == GOAL:
+                at = _closest(graph.gaps[ng], self.goal)
+                if fg in graph.gaps[ng].faces:
+                    exit_face = fg
+                else:
+                    if not (float(np.linalg.norm(self.goal - at)) <= horizon and graph.line_clear(at, self.goal)):
+                        return None
+                    exit_face = graph.side_face(ng, self.goal)
+                    if exit_face is None:
+                        return None
+                c = float(np.linalg.norm(self.goal - at))
+            else:
+                nj = walk(j)
+                if nj is None:
+                    return None
+                # the next gap must border the triangle this one leads into
+                shared = [f for f in graph.gaps[ng].faces if nj in graph.face_gaps[f]]
+                if not shared or not graph.crossable(shared[0], ng, nj):
+                    return None
+                exit_face = shared[0]
+                at = _closest(graph.gaps[ng], new.at[nj])
+                c = new.togo[nj] + float(np.linalg.norm(new.at[nj] - at)) + graph.squeeze(nj)
+            new.togo[ng], new.nxt[ng], new.at[ng], new.exit[ng] = c, (GOAL if j == GOAL else memo[j]), at, exit_face
+            memo[g] = ng
+            return ng
+
+        for g in list(self.togo):
+            walk(g)
+        new.carried = len(new.togo)
+        return new
 
 
 @register("gap_graph")
@@ -704,25 +762,27 @@ class GapGraphPlanner(BasePathfinder):
     name = "gap_graph"
     label = "gap graph"
     summary = (
-        "Routes through the gaps between rocks (Delaunay edges between their centres). Each goal gets a shared "
-        "field of exact costs to go (a resumable backward Dijkstra over the gaps), so ships heading the same way "
-        "reuse optimal 'highways' instead of searching. Crowded gaps cost extra, so a crowd spreads by gap "
-        "width. Ships aim at their own slot across each gap."
+        "Routes through the gaps between rocks (Delaunay edges between their centres). Each ship searches "
+        "forward from where it is and stops at the first gap from which the goal is in clear straight view, so "
+        "open and unseen space costs nothing. Found routes become shared 'highways' that later ships join "
+        "without searching. Crowded gaps cost extra, so a crowd spreads by gap width."
     )
-    overlays = ("gaps by width (red = closed)", "chosen gaps", "goal field: optimal next gap from every settled gap (magenta)", "gap traffic: ships due / lanes (orange = over)")
+    overlays = ("gaps by width (red = closed; only gaps a search looked at)", "chosen gaps", "highways: routes found so far, reused by later ships (magenta)", "this search: gaps it looked at (white dots)", "gap traffic: ships due / lanes (orange = over)")
     frees_start = False
     capabilities = {
         ("world", "continuous"): designed("sparse rocks: a route is the list of gaps to pass; concave rocks' bays and tunnels are meshed"),
         ("world", "grid"): cannot("merged grid walls are concave masses, not rocks; use a grid planner"),
-        ("knowledge", "fog"): designed("unknown space is open; the field is rebuilt as rocks are discovered"),
-        ("changes", "slow_edit"): adapted("the graph is rebuilt after the edit"),
+        ("knowledge", "fog"): designed("unknown space is open: once the goal is in clear view the route is a straight line"),
+        ("changes", "slow_edit"): adapted("the graph is rebuilt after the edit; highways keep their unchanged parts"),
         ("changes", "movers"): designed("gaps follow their drifting rocks and are judged at arrival time"),
-        ("agents", "crowd"): designed("one shared graph and one field per goal; each ship gets its own slot in a gap"),
+        ("agents", "crowd"): designed("one shared graph and shared highways per goal; each ship gets its own slot in a gap"),
     }
 
     def __init__(self, agent_radius: float = 0.35, horizon: float = DIRECT):
         self.agent_radius = agent_radius
-        self.horizon = horizon  # straight-line shortcut range
+        # Straight-line range: a goal in clear view within this distance needs
+        # no more gaps (inf: any distance; 0: always route to the goal's triangle).
+        self.horizon = horizon
         self.table_hits = 0
         self.table_misses = 0
         self._booked: dict = {}  # ship -> gap keys it has booked in the fleet traffic
@@ -744,20 +804,13 @@ class GapGraphPlanner(BasePathfinder):
         extra: dict[str, Any] = {"graph": graph, "portals": [], "t_plan": now}
         if fs is None or fg is None or fs == fg:
             return self._result([], start, goal, graph, extra, 0, t0, truncated=False)
-        # A clear straight line needs no gaps. Without this a ship that has
-        # crossed a Delaunay edge where a rock's margin covers it is sent back
-        # to that edge's free part, often behind it (measured: trips 1.24x the
-        # straight distance even with avoidance off).
+        # A clear straight line needs no gaps, however long: nothing the fleet
+        # knows is in the way, and unseen space is open.
         if float(np.linalg.norm(gl - s)) <= self.horizon and graph.line_clear(s, gl):
             extra["direct"] = True
             return self._result([], start, goal, graph, extra, 0, t0, truncated=False)
         key_of = graph.key_of
-        # The goal's field: exact cost to go from every gap it has settled so far,
-        # shared by every ship heading to this goal on this graph (see GoalField).
-        fkey = (fg, round(goal.x * 2), round(goal.y * 2))
-        field = graph.fields.get(fkey)
-        if field is None:
-            field = graph.fields[fkey] = GoalField(graph, gl, fg)
+        field = graph_field(graph, gl, fg, self.horizon)
         extra["field"] = field
         extra["fleet_table"] = self
         # Fleet traffic: gap key -> {ship: time it is due through the gap}.
@@ -765,7 +818,7 @@ class GapGraphPlanner(BasePathfinder):
         me = getattr(budget, "agent_id", None)
         held = set(self._release(traffic, me, now))
         extra["traffic"] = traffic
-
+        jammed = [False]
 
         def jam(g: int, dist: float) -> float:
             """Extra cost of gap g for a ship that gets there after `dist`: the
@@ -780,87 +833,191 @@ class GapGraphPlanner(BasePathfinder):
             t = now + dist / CRUISE
             last = t if key_of[g] in held else t + HEADWAY
             ahead = [tt for who, tt in due.items() if who != me and t - TRAFFIC_WINDOW < tt <= last]
-            return gap_delay(ahead, t, lanes(graph.gaps[g].width)) * CRUISE
+            d = gap_delay(ahead, t, lanes(graph.gaps[g].width)) * CRUISE
+            if d > 0.0:
+                jammed[0] = True
+            return d
 
         # A ship pinned against a rock can sit in a sliver triangle whose gaps
         # lead nowhere; if its own triangle has no way out, it starts from every
         # triangle within a ship's reach.
         expansions = 0
-        firsts: list[tuple[int, int]] = []  # (gap, the start triangle it leaves)
+        found = None
+        searched: list[int] = []
         for attempt in range(2):
             start_faces = [fs] if attempt == 0 else graph.faces_near(s, self.agent_radius + MARGIN + 0.6)
-            firsts = [(g, f0) for f0 in start_faces for g in graph.face_gaps[f0] if graph.passable(g)]
-            expansions += field.settle({g for g, _ in firsts})
-            firsts = [(g, f0) for g, f0 in firsts if g in field.togo]
-            if firsts:
+            found, n = self._search(graph, field, s, gl, fg, start_faces, jam, searched)
+            expansions += n
+            if found is not None:
                 break
-        if not firsts:
-            extra["blocked"] = not field.togo
+        extra["searched"] = searched
+        if found is None:
+            extra["blocked"] = True
             self.table_misses += 1
             return PathResult(path=(start,), success=False, expansions=expansions,
                               runtime_ms=(time.perf_counter() - t0) * 1000, extra=extra)
-        if expansions:
-            self.table_misses += 1
-        else:
+        chain, ats, exits, costs, total, joined, due = found
+        if joined is not None and expansions <= 1:
             self.table_hits += 1
             extra["table_hit"] = True
+        else:
+            self.table_misses += 1
+        extra["joined"] = joined
         extra["expanded_now"] = expansions
-        chain = self._follow(graph, field, s, fg, firsts, jam)
-        if not chain:
-            return PathResult(path=(start,), success=False, expansions=expansions,
-                              runtime_ms=(time.perf_counter() - t0) * 1000, extra=extra)
-        self._book(traffic, me, chain, key_of, graph, s, now)
+        field.expanded += extra["expanded_now"]
+        if not jammed[0]:
+            # Met no traffic: the route is optimal for the map the fleet knows,
+            # so later ships may join it as a highway.
+            n_new = len(chain) if joined is None else chain.index(joined)
+            field.add(chain[:n_new], ats[:n_new], exits[:n_new], [total - c for c in costs[:n_new]])
+        self._book(traffic, me, chain, due, key_of, now)
         return self._result(chain, start, goal, graph, extra, expansions, t0, False)
 
-    @staticmethod
-    def _follow(graph: GapGraph, field: GoalField, s: np.ndarray, fg: int, firsts, jam) -> list[int]:
-        """The ship's gaps: A* from s with the field's exact cost to go as the
-        heuristic. With no traffic the heuristic is perfect, so the search walks
-        straight down the field (one expansion per gap on the route). Traffic
-        only adds cost, so the search leaves the field's highway exactly where
-        a way round a crowded gap becomes cheaper, and nowhere else."""
-        togo = field.togo
+    def _search(self, graph: GapGraph, field: GoalField, s: np.ndarray, gl: np.ndarray, fg: int, start_faces, jam, searched):
+        """A* over gaps from the ship. h = a highway's cost to go where the gap
+        is on one, else the straight distance to the goal. It stops at the
+        first gap it takes off the heap that is on a highway (and the highway
+        ahead has no traffic), that opens into the goal's triangle, or from
+        which the goal is in clear straight view: there the rest of the route
+        is known exactly, and h is a lower bound everywhere else, so the route
+        is the cheapest one (for the map the fleet knows).
+
+        Returns ((chain, crossing points, exit triangles, cost so far at each
+        gap, total cost, highway gap joined or None), expansions)."""
         cost: dict[int, float] = {}
         parent: dict[int, int] = {}
         came: dict[int, int] = {}
         at: dict[int, np.ndarray] = {}
+        prev_pt: dict[int, np.ndarray] = {}
+        pure: dict[int, float] = {}  # cost so far without traffic waits (when the ship gets there)
         heap: list[tuple[float, float, int]] = []
-        for g, f0 in firsts:
-            pt = _closest(graph.gaps[g], s)
-            d = float(np.linalg.norm(pt - s))
-            c = d + jam(g, d) + graph.squeeze(g)
-            if c < cost.get(g, math.inf):
-                cost[g], parent[g], came[g], at[g] = c, -2, f0, pt
-                heapq.heappush(heap, (c + togo[g], c, g))
-        closed: set[int] = set()
-        end = None
-        while heap:
-            _, c, g = heapq.heappop(heap)
-            if g in closed or c > cost[g] + 1e-9:
-                continue
-            closed.add(g)
-            if field.nxt.get(g) == GOAL:
-                end = g  # its triangle holds the goal: straight there
-                break
-            for face in graph.gaps[g].faces:
-                if face == came[g]:
+        togo = field.togo
+
+        def h(g: int) -> float:
+            """Lower bound of the cost to go from g: exact on a highway; else the
+            straight distance, or (triangle inequality) a neighbouring highway
+            gap's cost to go less the distance to it, whichever is larger."""
+            t = togo.get(g)
+            if t is not None:
+                return t
+            x = at[g]
+            best_h = float(np.linalg.norm(gl - x))
+            if togo:
+                for f in graph.gaps[g].faces:
+                    for k in graph.face_gaps[f]:
+                        tk = togo.get(k)
+                        if tk is not None and tk > best_h:
+                            best_h = max(best_h, tk - float(np.linalg.norm(field.at[k] - x)))
+            return best_h
+
+        for f0 in start_faces:
+            for g in graph.face_gaps[f0]:
+                if not graph.passable(g):
                     continue
-                for g2 in graph.face_gaps[face]:
-                    if g2 == g or g2 in closed or g2 not in togo or not graph.crossable(face, g, g2):
-                        continue
-                    pt2 = _closest(graph.gaps[g2], at[g])
-                    step = float(np.linalg.norm(pt2 - at[g]))
-                    c2 = c + step + jam(g2, c + step) + graph.squeeze(g2)
-                    if c2 < cost.get(g2, math.inf) - 1e-9:
-                        cost[g2], parent[g2], came[g2], at[g2] = c2, g, face, pt2
-                        heapq.heappush(heap, (c2 + togo[g2], c2, g2))
-        if end is None:
-            return []
-        chain = [end]
-        while parent[chain[-1]] != -2:
-            chain.append(parent[chain[-1]])
-        chain.reverse()
-        return chain
+                pt = _closest(graph.gaps[g], s)
+                d = float(np.linalg.norm(pt - s))
+                c = d + jam(g, d) + graph.squeeze(g)
+                if c < cost.get(g, math.inf) - 1e-9:
+                    cost[g], parent[g], came[g], at[g], prev_pt[g] = c, -2, f0, pt, s
+                    pure[g] = d + graph.squeeze(g)
+                    heapq.heappush(heap, (c + h(g), c, g))
+        n = 0
+        tried_tail: set[int] = set()
+        best: list = [math.inf, None]  # cheapest highway join seen so far (total, gap)
+
+        def into_of(g: int) -> int | None:
+            return next((f for f in graph.gaps[g].faces if f != came[g]), None)
+
+        def offer(g: int) -> None:
+            """g was just reached: if it is on a highway (crossed the same way), note the join."""
+            if g in togo and field.exit.get(g) == into_of(g) and cost[g] + togo[g] < best[0]:
+                best[0], best[1] = cost[g] + togo[g], g
+
+        def free_ahead(g: int) -> bool:
+            """No ship queues anywhere on the highway after g."""
+            dist, prev = cost[g], at[g]
+            for j in field.suffix(g)[1:]:
+                dist += float(np.linalg.norm(field.at[j] - prev))
+                prev = field.at[j]
+                if jam(j, dist) > 0.0:
+                    return False
+            return True
+
+        def finish(g: int, end_total: float, joined: int | None):
+            chain = [g]
+            while parent[chain[-1]] != -2:
+                chain.append(parent[chain[-1]])
+            chain.reverse()
+            ats = [at[x] for x in chain]
+            exits = [next((f for f in graph.gaps[x].faces if f != came[x]), came[x]) for x in chain]
+            costs = [cost[x] for x in chain]
+            due = [pure[x] for x in chain]
+            if joined is not None:
+                rest = field.suffix(joined)[1:]
+                chain += rest
+                ats += [field.at[x] for x in rest]
+                exits += [field.exit[x] for x in rest]
+                costs += [end_total - togo[x] for x in rest]
+                due += [pure[joined] + togo[joined] - togo[x] for x in rest]
+            return (chain, ats, exits, costs, end_total, joined, due), n
+
+        for _, _, g in heap:
+            offer(g)
+        while heap:
+            f, c, g = heapq.heappop(heap)
+            if c > cost[g] + 1e-9:
+                continue
+            # A highway join within JOIN_SLACK of a lower bound on any route
+            # is taken at once: a ship next to a highway does not search every
+            # way round first just to prove it is a few % shorter.
+            while best[1] is not None and best[0] <= f * (1.0 + JOIN_SLACK):
+                gj = best[1]
+                best[0], best[1] = math.inf, None
+                total = cost[gj] + togo[gj]
+                if field.exit.get(gj) == into_of(gj) and free_ahead(gj):
+                    return finish(gj, total, gj)
+            n += 1
+            searched.append(g)
+            gap = graph.gaps[g]
+            into = into_of(g)
+            if into is None:
+                continue  # an edge of the map
+            if g in togo and field.exit.get(g) == into and free_ahead(g):
+                return finish(g, c + togo[g], g)
+            if g not in tried_tail:
+                tried_tail.add(g)
+                d_goal = float(np.linalg.norm(gl - at[g]))
+                if into == fg or (d_goal <= self.horizon and graph.line_clear(at[g], gl)):
+                    return finish(g, c + d_goal, None)
+            for g2 in graph.face_gaps[into]:
+                if g2 == g or not graph.passable(g2) or not graph.crossable(into, g, g2):
+                    continue
+                gap2 = graph.gaps[g2]
+                pt2 = _closest(gap2, at[g])
+                base = c
+                pbase = pure[g]
+                src = at[g]
+                # Any-angle (as in Theta*): if the line from the point before g
+                # to g2 still threads g, skip g's crossing point.
+                pp = prev_pt[g]
+                pj = _closest(gap2, pp)
+                if _threads(pp, pj, gap.p, gap.q, 0.05):
+                    alt = c - float(np.linalg.norm(at[g] - pp)) + float(np.linalg.norm(pj - pp))
+                    if alt < c + float(np.linalg.norm(pt2 - at[g])):
+                        cut = float(np.linalg.norm(at[g] - pp))
+                        pt2, base, pbase, src = pj, c - cut, pure[g] - cut, pp
+                step = float(np.linalg.norm(pt2 - src))
+                c2 = base + step + jam(g2, base + step) + graph.squeeze(g2)
+                if c2 < cost.get(g2, math.inf) - 1e-9:
+                    cost[g2], parent[g2], came[g2], at[g2], prev_pt[g2] = c2, g, into, pt2, src
+                    pure[g2] = pbase + step + graph.squeeze(g2)
+                    heapq.heappush(heap, (c2 + h(g2), c2, g2))
+                    offer(g2)
+        gj = best[1]
+        if gj is not None and field.exit.get(gj) == into_of(gj) and free_ahead(gj):
+            return finish(gj, cost[gj] + togo[gj], gj)
+        return None, n
+
 
     def _release(self, traffic: dict, me, now: float) -> tuple:
         """Forget this ship's earlier bookings (returned), and bookings long past."""
@@ -879,16 +1036,15 @@ class GapGraphPlanner(BasePathfinder):
                     del traffic[key]
         return mine
 
-    def _book(self, traffic: dict, me, chain, key_of, graph, s, now: float) -> None:
-        """Tell the fleet when this ship will pass each gap of its route."""
+    def _book(self, traffic: dict, me, chain, costs, key_of, now: float) -> None:
+        """Tell the fleet when this ship gets to each gap of its route: the
+        search's own distance there (waits left out, as in `jam`) at CRUISE,
+        so the next ship compares its arrival with the same yardstick."""
         if me is None:
             return
-        dist, prev, keys = 0.0, s, []
-        for g in chain:
-            mid = _closest(graph.gaps[g], prev) if graph.gaps[g].p is not None else prev
-            dist += float(np.linalg.norm(mid - prev))
-            prev = mid
-            traffic.setdefault(key_of[g], {})[me] = now + dist / CRUISE
+        keys = []
+        for g, c in zip(chain, costs):
+            traffic.setdefault(key_of[g], {})[me] = now + c / CRUISE
             keys.append(key_of[g])
         self._booked[me] = keys
 
@@ -948,9 +1104,8 @@ class GapGraphPlanner(BasePathfinder):
             if gap.a >= graph.n_rocks and gap.b >= graph.n_rocks and graph._same_side(gap.a, gap.b):
                 continue  # along the map edge
             a, b = graph.sites[gap.a], graph.sites[gap.b]
-            if not gap.built:  # never looked at: the triangulation edge, faint
-                pygame.draw.line(layer, (150, 160, 190, 35), camera.local(Vec2(*a)), camera.local(Vec2(*b)), 1)
-                continue
+            if not gap.built:
+                continue  # never looked at (open or unseen space the routes cross in a straight line): not drawn
             if gap.p is None:  # closed or blocked
                 pygame.draw.line(layer, (220, 80, 80, 90), camera.local(Vec2(*a)), camera.local(Vec2(*b)), 1)
                 continue
@@ -1000,32 +1155,40 @@ class GapGraphPlanner(BasePathfinder):
 
     @staticmethod
     def _draw_field(surface, camera, ex, graph) -> None:
-        """The goal field ("highways"): every gap it has settled, with a line to
-        the gap it leads to (magenta). Any ship that starts next to these
-        follows them without searching; the lines are optimal routes for the
-        map as the fleet knows it."""
+        """Highways (magenta): every gap on a route some ship already found to
+        this goal, with a line to the gap it leads to, or a thin line straight
+        to the goal where the goal is in clear view. A ship that reaches one
+        follows it without searching. White dots: the gaps this ship's own
+        search looked at (few, because it stops once the goal is in view)."""
         import pygame
 
         field: GoalField | None = ex.get("field")
         if field is None or field.graph is not graph:
             return
         col = (235, 90, 220)
+        goal = camera.local(Vec2(*field.goal))
         for g in field.settled:
             a = camera.local(Vec2(*field.at[g]))
             pygame.draw.circle(surface, col, a, 2)
             nxt = field.nxt.get(g, GOAL)
-            if nxt == GOAL or nxt not in field.at:
-                continue
-            pygame.draw.line(surface, col, a, camera.local(Vec2(*field.at[nxt])), 1)
+            if nxt == GOAL:
+                pygame.draw.line(surface, (150, 70, 140), a, goal, 1)
+            elif nxt in field.at:
+                pygame.draw.line(surface, col, a, camera.local(Vec2(*field.at[nxt])), 1)
+        for g in ex.get("searched", ()):
+            gap = graph.gaps[g]
+            if gap.p is not None:
+                pygame.draw.circle(surface, (240, 240, 240), camera.local(Vec2(*gap.mid)), 3, 1)
         owner = ex.get("fleet_table")
         hits = getattr(owner, "table_hits", 0)
         misses = getattr(owner, "table_misses", 0)
         if not pygame.font.get_init():
             pygame.font.init()
         font = pygame.font.Font(None, 20)
-        n = ex.get("expanded_now", 0)
-        this = "reused it as is" if not n else f"grew it by {n} gaps"
+        n = len(ex.get("searched", ()))
+        how = "joined a highway" if ex.get("joined") is not None else "then straight to the goal"
         rate = f"{hits / (hits + misses):.0%}" if hits + misses else "-"
-        txt = f"goal field: {len(field.settled)} gaps settled  |  this route {this}  |  fleet reuse {rate} ({hits}/{hits + misses})"
+        kept = f" ({field.carried} kept from the last map)" if field.carried else ""
+        txt = f"highways: {len(field.settled)} gaps{kept}  |  this route: searched {n} gaps, {how}  |  fleet reuse {rate} ({hits}/{hits + misses})"
         img = font.render(txt, True, col)
-        surface.blit(img, (10, 10))
+        surface.blit(img, (10, 36))  # below the pause banner

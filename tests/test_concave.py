@@ -173,7 +173,8 @@ def test_gap_graph_routes_into_bays_and_tunnels_without_cutting_rock():
         assert res.success, shape_fn.__name__
         assert res.path[-1] == goal
         assert _route_clear(res.path, polys), shape_fn.__name__  # the old one-site-per-rock graph cut through all but the U
-        assert any(k for k in (res.extra["graph"].gaps[g].kind for g in res.extra["chain"]))  # it used the pocket mesh
+        if shape_fn is not _s_rock:  # the S rock's goal is in clear straight view from outside its hull
+            assert any(k for k in (res.extra["graph"].gaps[g].kind for g in res.extra["chain"]))  # it used the pocket mesh
 
 
 def test_pockets_have_mouths_and_overlapping_hulls_share_one_cluster():

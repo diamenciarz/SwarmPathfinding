@@ -6,7 +6,7 @@ from __future__ import annotations
 import heapq
 import math
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
@@ -38,6 +38,11 @@ class GridBestFirst(BasePathfinder):
     Subclasses only choose the weights of g and h."""
 
     uses_weight = False
+    # Continuous worlds: stop at a clear straight line to the goal, and share
+    # found routes with the fleet (FleetRoutes). Weighted A* only, so the
+    # textbook planners keep their textbook searches.
+    fleet = False
+    _stop = None
     records_trace = True  # fills Budget.record_trace requests (step-through replay)
     # Continuous worlds: unblock the start cell when inflation swallowed it. Planners
     # that share work between agents (flow fields) keep one map and step out instead.
@@ -81,7 +86,7 @@ class GridBestFirst(BasePathfinder):
         """Cells of the route (consecutive cells may be far apart, the segments
         between them are free), expansions, and the closed mask."""
         gw, hw = self.weights(budget)
-        return best_first_search(blocked, start, goal, gw, hw, max_expansions, trace)
+        return best_first_search(blocked, start, goal, gw, hw, max_expansions, trace, getattr(self, "_stop", None))
 
     def plan(
         self,
@@ -108,9 +113,46 @@ class GridBestFirst(BasePathfinder):
             return PathResult(path=(start,), success=False, runtime_ms=_ms(t0))
         max_exp = budget.max_expansions if budget is not None else None
         trace = SearchTrace(cell_size=grid.cell_size) if budget is not None and budget.record_trace else None
-        cells, expansions, closed = self.search(blocked, s_cell, g_cell, budget, max_exp, trace)
         gw, hw = self.weights(budget)
-        extra = {"closed": closed, "cell_size": grid.cell_size, "weight": hw, "g_weight": gw}
+        extra: dict[str, Any] = {"closed": None, "cell_size": grid.cell_size, "weight": hw, "g_weight": gw}
+        fleet = self.fleet and belief.kind == "continuous"
+        how: dict[str, Any] = {}
+        if fleet:
+            routes = fleet_routes(belief, self.agent_radius, self.resolution)
+            routes.sync(grid.blocked)
+            gkey = (round(goal.x, 2), round(goal.y, 2))
+            extra["fleet"] = (routes, gkey)
+            end = grid.cell_size * 1.5  # a start or goal hugging a rock sits in its grown margin
+            if not grid.segment_blocked(start, goal, end, end):
+                # Nothing the fleet knows is in the way (unseen space is open): no search.
+                extra["closed"] = np.zeros_like(grid.blocked)
+                extra["direct"] = True
+                return PathResult(path=(start, goal), cost=start.dist(goal), success=True, runtime_ms=_ms(t0), extra=extra)
+            index = routes.index(gkey)
+            width = grid.width
+
+            def stop(cur: int, n: int) -> bool:
+                hit = index.get(cur) if index else None
+                if hit is not None:
+                    route, pos = hit
+                    c = Cell(cur % width, cur // width)
+                    if route[pos][1] != LINE or not grid.segment_blocked(grid.center(c), goal, 0.0, end):
+                        how["join"] = (route, pos)
+                        return True
+                if n == 1 or (n & (n - 1) == 0 and n >= 8) or n % LOS_EVERY == 0:
+                    c = Cell(cur % width, cur // width)
+                    a = start if n == 1 else grid.center(c)
+                    if not grid.segment_blocked(a, goal, end if n == 1 else 0.0, end):
+                        how["line"] = True
+                        return True
+                return False
+
+            self._stop = stop
+        try:
+            cells, expansions, closed = self.search(blocked, s_cell, g_cell, budget, max_exp, trace)
+        finally:
+            self._stop = None
+        extra["closed"] = closed
         extra.update(self.debug_extra())
         if trace is not None:
             extra["trace"] = trace
@@ -118,7 +160,25 @@ class GridBestFirst(BasePathfinder):
             return PathResult(
                 path=(start,), success=False, expansions=expansions, runtime_ms=_ms(t0), extra=extra
             )
-        pts = [start] + [grid.center(c) for c in cells[1:-1]] + [goal]
+        if "join" in how:
+            # Follow the fleet route from the cell where this search met it.
+            route, pos = how["join"]
+            rest = [grid.center(Cell(c % grid.width, c // grid.width)) for c, kind in route[pos + 1 :] if kind == KNOT]
+            pts = [start] + [grid.center(c) for c in cells[1:]] + rest + [goal]
+            extra["joined"] = grid.center(cells[-1])
+        elif "line" in how:
+            # The goal is in clear straight view from here: no more search.
+            pts = [start] + [grid.center(c) for c in cells[1:]] + [goal]
+            extra["line_from"] = grid.center(cells[-1])
+        else:
+            pts = [start] + [grid.center(c) for c in cells[1:-1]] + [goal]
+        if fleet:
+            entries = route_cells(cells, grid.width, grid.blocked, goal if "line" in how else None, grid)
+            if "join" in how:
+                route, pos = how["join"]
+                have = {c for c, _ in entries}
+                entries += [e for e in route[pos:] if e[0] not in have]
+            routes.add(gkey, entries)
         if len(pts) > 2 and grid.segment_blocked(start, pts[1], ignore_a=grid.cell_size * 0.25):
             # An off-centre start would clip a wall corner on the way to the next
             # cell; go via the centre of the start cell first.
@@ -173,9 +233,60 @@ class WeightedAStarPlanner(GridBestFirst):
     at most w times the optimum."""
 
     uses_weight = True
+    fleet = True
     params = (("w", "heuristic weight", 1.0, 3.0),)
     label = "weighted A*"
-    summary = "Best-first grid search on f = g + w*h. w = 1 is optimal A*; larger w is faster but up to w times longer."
+    summary = (
+        "Best-first grid search on f = g + w*h. w = 1 is optimal A*; larger w is faster but up to w times longer. "
+        "In continuous worlds it stops as soon as the goal is in clear straight view (open and unseen space cost "
+        "nothing), and found routes are shared with the fleet: a later search that touches one follows it."
+    )
+    overlays = GridBestFirst.overlays + ("fleet routes to this goal (magenta)", "where this search stopped")
+    capabilities = {
+        **GridBestFirst.capabilities,
+        ("knowledge", "fog"): adapted("unknown cells count as free; the route ends in a straight line once the goal is in clear view"),
+        ("agents", "crowd"): adapted("shared fleet routes per goal: a search that touches one follows it; a map change cuts only the part near the change"),
+    }
+
+    @staticmethod
+    def draw_overlay(surface, camera, result, blocked=None) -> None:
+        """Fleet routes to the focus ship's goal (magenta), and where its own
+        search stopped: joining a fleet route (magenta ring) or with the goal
+        in clear view (cyan ring, straight line from there)."""
+        import pygame
+
+        fleet = result.extra.get("fleet")
+        if fleet is None:
+            return
+        routes, gkey = fleet
+        cs = result.extra.get("cell_size", 0.5)
+        width = None
+        if routes.blocked is not None:
+            width = routes.blocked.shape[1]
+        layer = pygame.Surface(surface.get_size(), pygame.SRCALPHA)
+        if width:
+            goal = camera.local(Vec2(*gkey))
+            for route in routes.routes(gkey):
+                # its path cells, then (if it ends in a straight line) straight to the goal
+                pts = [camera.local(Vec2((c % width + 0.5) * cs, (c // width + 0.5) * cs)) for c, kind in route if kind == KNOT]
+                if not pts:  # only a straight stretch is left of it
+                    c = route[0][0]
+                    pts = [camera.local(Vec2((c % width + 0.5) * cs, (c // width + 0.5) * cs))]
+                pts.append(goal)
+                pygame.draw.lines(layer, (235, 90, 220, 110), False, pts, 2)
+        surface.blit(layer, (0, 0))
+        if "joined" in result.extra:
+            pygame.draw.circle(surface, (235, 90, 220), camera.local(result.extra["joined"]), 7, 2)
+        if "line_from" in result.extra:
+            pygame.draw.circle(surface, (90, 230, 255), camera.local(result.extra["line_from"]), 7, 2)
+        if not pygame.font.get_init():
+            pygame.font.init()
+        font = pygame.font.Font(None, 20)
+        how = ("no search: goal in clear view" if result.extra.get("direct") else
+               "joined a fleet route" if "joined" in result.extra else
+               "stopped: goal in clear view" if "line_from" in result.extra else "searched to the goal")
+        txt = f"fleet routes: {len(routes.routes(gkey))}  |  this search: {result.expansions} cells, {how}  |  kept / cut on map changes: {routes.kept} / {routes.cut}"
+        surface.blit(font.render(txt, True, (235, 90, 220)), (10, 36))  # below the pause banner
 
     def weights(self, budget: Budget | None) -> tuple[float, float]:
         return 1.0, max(1.0, budget.weight if budget is not None else self.weight)
@@ -193,12 +304,17 @@ def best_first_search(
     h_weight: float,
     max_expansions: int | None,
     trace: SearchTrace | None = None,
+    stop: Callable[[int, int], bool] | None = None,
 ) -> tuple[list[Cell] | None, int, np.ndarray]:
     """8-connected best-first search ordered by f = g_weight * g + h_weight * h
     (octile h, no corner cutting, closed cells are never reopened).
 
     (1, 0) Dijkstra, (1, 1) A*, (1, w) weighted A*, (0, 1) greedy best-first.
-    Ties on f go to the larger g (deeper first), then to insertion order."""
+    Ties on f go to the larger g (deeper first), then to insertion order.
+
+    `stop(cell index, expansions)`, if given, is asked about every expanded
+    cell; when it says True the search ends there, with the route to that
+    cell (the caller knows how to go on from it)."""
     h, width = blocked.shape
     flat_blocked = blocked.ravel().tolist()
     n = h * width
@@ -236,6 +352,10 @@ def best_first_search(
         if cur == t:
             found = True
             break
+        if stop is not None and stop(cur, expansions):
+            found = True
+            t = cur
+            break
         if max_expansions is not None and expansions >= max_expansions:
             break
         cy, cx = divmod(cur, width)
@@ -253,7 +373,9 @@ def best_first_search(
             if ng < g[nb]:
                 g[nb] = ng
                 parent[nb] = cur
-                hn = octile(nx, ny)
+                ddx = nx - gx if nx > gx else gx - nx
+                ddy = ny - gy if ny > gy else gy - ny
+                hn = ddx + k * ddy if ddx > ddy else ddy + k * ddx
                 fn = g_weight * ng + h_weight * hn
                 heapq.heappush(heap, (fn, -ng, counter, nb))
                 counter += 1
@@ -276,3 +398,150 @@ def _xy(index: int, width: int) -> tuple[int, int]:
     if index < 0:
         return -1, -1
     return index % width, index // width
+
+
+# ------------------------------------------------------------ fleet routes
+
+LOS_EVERY = 32  # weighted A* checks for a clear straight line to the goal after 1, 8, 16 expansions, then every 32
+ROUTES_PER_GOAL = 48
+KNOT, LINK, LINE = 0, 1, 2  # route cell kinds: a path cell / a corner cell beside a diagonal step / on the straight tail
+
+
+class FleetRoutes:
+    """Routes weighted A* has found, per goal, shared by every ship heading
+    there (fleet reuse). A search that reaches any cell of one stops and
+    follows it. Each route is a list of (flat cell index, kind): the path's
+    cells (KNOT), the corner cells beside its diagonal steps (LINK, so a
+    crossing search cannot slip through between two diagonal cells), and the
+    cells along its final straight line to the goal (LINE).
+
+    When the map changes, every route cell within REACH cells of a cell that
+    changed is cut, and the part of the route before the cut is forgotten.
+    The part after the cut is kept: it runs through map nobody changed, and
+    a ship that has to go round the new rock rejoins it there (Stan: unseen
+    or unchanged parts never need planning again)."""
+
+    REACH = 2
+
+    def __init__(self):
+        self.blocked: np.ndarray | None = None  # the plan grid the routes were checked against
+        self.goals: dict[tuple, tuple[list, dict]] = {}  # goal key -> (routes, index: cell -> (route, pos))
+        self.cut = 0  # route cells forgotten because the map changed near them
+        self.kept = 0  # route cells kept across map changes
+
+    def sync(self, blocked: np.ndarray) -> None:
+        """Cut routes where the plan grid changed since the last call."""
+        old = self.blocked
+        self.blocked = blocked
+        if old is None or old is blocked or not self.goals:
+            return
+        if old.shape != blocked.shape:
+            self.goals.clear()
+            return
+        diff = old ^ blocked
+        if not diff.any():
+            return
+        near = diff.copy()
+        for _ in range(self.REACH):  # grow by one cell (8-neighbourhood) per pass
+            g = near.copy()
+            g[1:, :] |= near[:-1, :]
+            g[:-1, :] |= near[1:, :]
+            g[:, 1:] |= near[:, :-1]
+            g[:, :-1] |= near[:, 1:]
+            near = g
+            g = near.copy()
+            g[1:, 1:] |= near[:-1, :-1]
+            g[:-1, :-1] |= near[1:, 1:]
+            g[1:, :-1] |= near[:-1, 1:]
+            g[:-1, 1:] |= near[1:, :-1]
+            near = g
+        flat_near = near.ravel()
+        for key in list(self.goals):
+            routes, _ = self.goals[key]
+            kept = []
+            for r in routes:
+                cells = np.fromiter((c for c, _ in r), dtype=np.int64, count=len(r))
+                hit = np.flatnonzero(flat_near[cells])
+                if not len(hit):
+                    kept.append(r)
+                    continue
+                rest = r[int(hit[-1]) + 1 :]
+                self.cut += len(r) - len(rest)
+                if len(rest) >= 2:
+                    kept.append(rest)
+                    self.kept += len(rest)
+            self._reindex(key, kept)
+
+    def _reindex(self, key, routes: list) -> None:
+        if not routes:
+            self.goals.pop(key, None)
+            return
+        index: dict[int, tuple] = {}
+        for r in routes:
+            for pos, (c, _) in enumerate(r):
+                index[c] = (r, pos)
+        self.goals[key] = (routes, index)
+
+    def index(self, key) -> dict | None:
+        hit = self.goals.get(key)
+        return hit[1] if hit is not None else None
+
+    def routes(self, key) -> list:
+        hit = self.goals.get(key)
+        return hit[0] if hit is not None else []
+
+    def add(self, key, route: list) -> None:
+        if len(route) < 2:
+            return
+        routes, index = self.goals.get(key, ([], {}))
+        routes.append(route)
+        for pos, (c, _) in enumerate(route):
+            index[c] = (route, pos)
+        if len(routes) > ROUTES_PER_GOAL:
+            old = routes.pop(0)
+            for c, _ in old:
+                if index.get(c, (None,))[0] is old:
+                    del index[c]
+        self.goals[key] = (routes, index)
+
+
+def fleet_routes(belief: BeliefMap, radius: float, resolution: float) -> FleetRoutes:
+    key = ("fleet_routes", radius, resolution)
+    hit = belief.derived.get(key)
+    if hit is None:
+        hit = belief.derived[key] = FleetRoutes()
+    return hit
+
+
+def route_cells(cells: list[Cell], width: int, blocked: np.ndarray, tail_to: Vec2 | None, grid) -> list:
+    """(flat index, kind) entries for a found path (see FleetRoutes)."""
+    out: list = []
+    seen: set[int] = set()
+
+    def put(x: int, y: int, kind: int) -> None:
+        i = y * width + x
+        if i not in seen and not blocked[y, x]:
+            seen.add(i)
+            out.append((i, kind))
+
+    for k, c in enumerate(cells):
+        if k:
+            p = cells[k - 1]
+            if p.x != c.x and p.y != c.y and abs(p.x - c.x) == 1 and abs(p.y - c.y) == 1:
+                put(c.x, p.y, LINK)
+                put(p.x, c.y, LINK)
+        put(c.x, c.y, KNOT)
+    if tail_to is not None and cells:
+        a = grid.center(cells[-1])
+        n = max(2, int(math.ceil(a.dist(tail_to) / (grid.cell_size * 0.5))) + 1)
+        prev = cells[-1]
+        for t in np.linspace(0.0, 1.0, n)[1:]:
+            c = grid.to_cell(Vec2(a.x + (tail_to.x - a.x) * t, a.y + (tail_to.y - a.y) * t))
+            if c == prev:
+                continue
+            if c.x != prev.x and c.y != prev.y:
+                put(c.x, prev.y, LINE)
+                put(prev.x, c.y, LINE)
+            put(c.x, c.y, LINE)
+            prev = c
+    return out
