@@ -267,6 +267,7 @@ class LiveApp:
             Slider("vision_radius", "Vision radius", 2.0, 16.0, 6.0, section="Swarm"),
             Check("fow", "Fog of war", True, section="Swarm"),
             Check("los", "Vision blocked by walls / rocks", True, section="Swarm"),
+            Cycle("vision_check", "Rock sighting", ["sampled", "exact"], 0, section="Swarm", display={"sampled": "sampled (fast)", "exact": "exact"}),
             Cycle("avoidance", "Avoidance", list(AVOIDANCE), 0, section="Swarm", display=AVOID_LABEL),
             Slider("avoid_hz", "Avoidance updates / s", 2, 30, 10, integer=True, section="Swarm"),
             Slider("rollout_dirs", "Rollout directions", 3, 21, 9, integer=True, section="Swarm"),
@@ -345,6 +346,7 @@ class LiveApp:
         for key in VIEW_KEYS:
             self.panel.get(key).visible = has_trace and bool(vals["show_search"])
         self.panel.get("vision_radius").enabled = vals["vision"] != "none"
+        self.panel.get("vision_check").visible = not grid and bool(vals["fow"]) and bool(vals["los"])
         forced = any(getattr(_planner_class(p), "forces_avoidance", False) for p in self._pane_planners(vals["planner"]))
         self.panel.get("avoidance").enabled = not forced
         self.panel.get("show_orca").visible = forced or vals["avoidance"] != "none"
@@ -656,6 +658,7 @@ class LiveApp:
         sc = sim.scenario
         assert sc is not None
         world = sc.world
+        sim.draw_fog = True  # paint every look into the fog map from now on
         if isinstance(world, GridWorld):
             if sim.config.fow:
                 draw_belief_grid(surface, camera, world, sc.belief, sim.visible)
