@@ -18,6 +18,7 @@ class PolygonObstacle:
     polygon: Polygon
     velocity: Vec2 = field(default_factory=lambda: Vec2(0.0, 0.0))
     _pos: Vec2 | None = field(default=None, repr=False, compare=False)  # cached centroid
+    _verts: tuple | None = field(default=None, repr=False, compare=False)  # cached vertices()
 
     @property
     def position(self) -> Vec2:
@@ -32,8 +33,12 @@ class PolygonObstacle:
         return PolygonObstacle(id=self.id, polygon=moved, velocity=self.velocity, _pos=self.position + delta)
 
     def vertices(self) -> tuple[Vec2, ...]:
-        coords = list(self.polygon.exterior.coords)[:-1]
-        return tuple(Vec2(x, y) for x, y in coords)
+        # Cached: the polygon never changes (moving rocks are new obstacles), and
+        # handing out the same tuple lets belief/avoidance caches hit by identity.
+        if self._verts is None:
+            coords = list(self.polygon.exterior.coords)[:-1]
+            self._verts = tuple(Vec2(x, y) for x, y in coords)
+        return self._verts
 
 
 @dataclass(slots=True)

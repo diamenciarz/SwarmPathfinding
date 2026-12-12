@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from swarmpathfinding.core.belief import GHOST_GROWTH, GHOST_MAX_GROWTH
 from swarmpathfinding.sim.orca import EPS, PERTURB, Line, _lp2, _lp3, orca_lines
 
 AVOIDANCE = ("none", "orca", "orca_rocks", "avo", "nh_orca", "rollout")
@@ -237,20 +238,108 @@ def _planes(poly: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def _rock_shape(shapes: dict, rec):
     """A record's convex outline relative to its position, with the inflate
     direction of each corner, computed once per observed shape: a drifting rock
-    only translates, so each frame needs one add instead of hull + inflate."""
+    only translates, so each frame needs one add instead of hull + inflate.
+
+    A re-sighted drifting rock comes back as a new record whose relative corners
+    differ from the last ones only in the last bits. `hull` works on corners
+    rounded to 1e-9, so when the rounded corners match, its result (and the
+    inflate directions) would be exactly the same: reuse them."""
     hit = shapes.get(rec.id)
     if hit is not None and hit[0] is rec.vertices and hit[1] is rec.position:
         return hit[2]
     pts = np.array([(v.x - rec.position.x, v.y - rec.position.y) for v in rec.vertices], dtype=float)
-    if len(pts) < 3:
+    key = np.round(pts, 9)
+    if hit is not None and hit[3] is not None and hit[3].shape == key.shape and np.array_equal(hit[3], key):
+        shape = hit[2]
+    elif len(pts) < 3:
         shape = None
     else:
         rel = hull(pts)
         bis = inflate(rel, 1.0) - rel  # inflate(p, r) == p + bis * r
         c = rel.mean(axis=0)
         shape = (rel, bis, c, float(np.max(np.linalg.norm(rel - c, axis=1))), {})
-    shapes[rec.id] = (rec.vertices, rec.position, shape)
+    shapes[rec.id] = (rec.vertices, rec.position, shape, key)
     return shape
+
+
+_EDGES: dict = {}
+
+
+def _edge_walls(size: tuple[float, float]) -> list:
+    """The four still walls just outside the map, as (outline, center, reach)."""
+    hit = _EDGES.get(size)
+    if hit is None:
+        w, h = size
+        hit = []
+        for x0, y0, x1, y1 in ((-2, -2, w + 2, 0), (-2, h, w + 2, h + 2), (-2, 0, 0, h), (w, 0, w + 2, h)):
+            poly = np.array([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], dtype=float)
+            c = poly.mean(axis=0)
+            hit.append((poly, c, float(np.max(np.linalg.norm(poly - c, axis=1)))))
+        _EDGES[size] = hit
+    return [(p.copy(), c.copy(), r) for p, c, r in hit]
+
+
+class _RockTable:
+    """The believed rocks' outlines packed into flat arrays: rebuilt only when
+    the belief's records change (a sighting, a new or forgotten rock), not every
+    frame. Shapes come from `_rock_shape`'s per-record cache."""
+
+    __slots__ = (
+        "bis",
+        "counts",
+        "idx",
+        "m",
+        "per_r",
+        "pos",
+        "recs",
+        "rel",
+        "rel_c",
+        "rel_reach",
+        "rels",
+        "seen",
+        "starts",
+        "still",
+        "vel",
+    )
+
+    @classmethod
+    def of(cls, belief) -> _RockTable:
+        recs = list(belief.obstacles.values())
+        hit = belief.derived.get("avoid_table")
+        if hit is not None and len(hit.recs) == len(recs) and all(a is b for a, b in zip(hit.recs, recs)):
+            return hit
+        table = cls(belief.derived.setdefault("avoid_shapes", {}), recs)
+        belief.derived["avoid_table"] = table
+        return table
+
+    def __init__(self, shapes: dict, recs: list) -> None:
+        self.recs = recs
+        keep, rels, bis, rel_c, rel_reach, per_r = [], [], [], [], [], []
+        for rec in recs:
+            shape = _rock_shape(shapes, rec)
+            if shape is None:
+                continue
+            keep.append(rec)
+            rels.append(shape[0])
+            bis.append(shape[1])
+            rel_c.append(shape[2])
+            rel_reach.append(shape[3])
+            per_r.append(shape[4])
+        self.m = len(keep)
+        self.rels, self.per_r = rels, per_r
+        if not keep:
+            return
+        self.counts = np.array([len(r) for r in rels])
+        self.starts = np.concatenate(([0], np.cumsum(self.counts)[:-1]))
+        self.idx = np.repeat(np.arange(self.m), self.counts)
+        self.rel = np.concatenate(rels)
+        self.bis = np.concatenate(bis)
+        self.rel_c = np.array(rel_c)
+        self.rel_reach = np.array(rel_reach)
+        self.pos = np.array([(r.position.x, r.position.y) for r in keep])
+        self.vel = np.array([(r.velocity.x, r.velocity.y) for r in keep])
+        self.seen = np.array([r.last_seen_time for r in keep], dtype=float)
+        self.still = np.array([r.velocity.length_sq() == 0.0 for r in keep])
 
 
 @dataclass(slots=True)
@@ -270,39 +359,55 @@ class Rocks:
     @classmethod
     def from_belief(cls, belief, now: float, size: tuple[float, float] | None = None) -> Rocks:
         """Believed rocks at `now`; with `size`, the map's edges are added as four
-        still walls (ships know where the map ends)."""
+        still walls (ships know where the map ends).
+
+        Vectorised over all rocks: the per-record outlines are packed into flat
+        arrays once per set of records (`_RockTable`), and each frame only coasts
+        and grows them in a handful of numpy calls. Elementwise the arithmetic is
+        the same as the old per-rock loop, so the outlines are bit-identical."""
         polys, vel, cen, reach = [], [], [], []
         if size is not None:
-            w, h = size
-            for x0, y0, x1, y1 in ((-2, -2, w + 2, 0), (-2, h, w + 2, h + 2), (-2, 0, 0, h), (w, 0, w + 2, h)):
-                poly = np.array([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], dtype=float)
-                c = poly.mean(axis=0)
+            for poly, c, r in _edge_walls(size):
                 polys.append(poly)
                 vel.append((0.0, 0.0))
                 cen.append(c)
-                reach.append(float(np.max(np.linalg.norm(poly - c, axis=1))))
-        shapes = belief.derived.setdefault("avoid_shapes", {})
+                reach.append(r)
+        table = _RockTable.of(belief)
         src: dict = {}
-        for rec in belief.obstacles.values():
-            shape = _rock_shape(shapes, rec)
-            if shape is None:
-                continue
-            rel, bis, rel_c, rel_reach, per_r = shape
-            pos = rec.ghost_position(now)
-            off = np.array((pos.x, pos.y))
-            grow = rec.uncertainty(now)
-            if grow > 1e-3:
-                poly = rel + bis * grow + off  # == inflate(rel + off, grow)
-                c = poly.mean(axis=0)
-                reach.append(float(np.max(np.linalg.norm(poly - c, axis=1))))
-            else:
-                poly = rel + off
-                c = rel_c + off
-                reach.append(rel_reach)
-                src[len(polys)] = (per_r, rel, off)
-            polys.append(poly)
-            vel.append((rec.velocity.x, rec.velocity.y))
-            cen.append(c)
+        if table.m:
+            t = table
+            dt = np.maximum(0.0, now - t.seen)
+            off = t.pos + t.vel * dt[:, None]  # == rec.ghost_position(now)
+            grow = np.where(t.still, 0.0, np.minimum(GHOST_MAX_GROWTH, GHOST_GROWTH * dt))  # == rec.uncertainty(now)
+            grown = grow > 1e-3
+            g = np.where(grown, grow, 0.0)[t.idx]
+            exact = t.rel + off[t.idx]
+            flat = np.where((g > 0.0)[:, None], t.rel + t.bis * g[:, None] + off[t.idx], exact)
+            rock_polys = np.split(flat, t.starts[1:])
+            c = t.rel_c + off
+            r = t.rel_reach.copy()
+            if grown.any():
+                sel = np.flatnonzero(grown)
+                rows = np.isin(t.idx, sel)
+                # Summed corner by corner, in order: what poly.mean(axis=0) does.
+                cnt, st = t.counts[sel], t.starts[sel]
+                sums = flat[st].copy()
+                for k in range(1, int(cnt.max())):
+                    more = cnt > k
+                    sums[more] += flat[st[more] + k]
+                gc = sums / cnt[:, None]
+                c[sel] = gc
+                cfull = np.zeros_like(flat)
+                cfull[rows] = c[t.idx[rows]]
+                dist = np.linalg.norm(flat - cfull, axis=1)
+                r[sel] = np.maximum.reduceat(dist, t.starts)[sel]
+            base = len(polys)
+            for i in np.flatnonzero(~grown).tolist():
+                src[base + i] = (t.per_r[i], t.rels[i], off[i])
+            polys.extend(rock_polys)
+            vel.extend(t.vel)
+            cen.extend(c)
+            reach.extend(r.tolist())
         if not polys:
             return cls([], np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0))
         return cls(polys, np.array(vel), np.array(cen), np.array(reach), n_edges=4 if size is not None else 0, src=src)
