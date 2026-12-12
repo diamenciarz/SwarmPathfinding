@@ -26,7 +26,7 @@ from swarmpathfinding.core.capabilities import (
     scenario_traits,
 )
 from swarmpathfinding.core.registry import _REGISTRY, ensure_builtin_planners, list_planners
-from swarmpathfinding.generators.scenarios import GRID_MAPS, POLY_MAPS, START_LAYOUTS
+from swarmpathfinding.generators.scenarios import ASTEROID_MAPS, GRID_MAPS, POLY_MAPS, START_LAYOUTS
 from swarmpathfinding.physics.chassis import CHASSIS, CHASSIS_LABEL
 from swarmpathfinding.sim.simulation import CHANGES
 from swarmpathfinding.viz.colors import (
@@ -68,7 +68,7 @@ SHORT = {
     "shared": "1 goal",
     "opposite": "2 groups",
 }
-DENSITY_MAPS = {"bernoulli", "clustered", "open", "polygons", "sparse", "clutter", "asteroids"}
+DENSITY_MAPS = {"bernoulli", "clustered", "open", "polygons", "sparse", "clutter", "asteroids", "caves"}
 
 from swarmpathfinding.sim.avoid import AVOID_LABEL, AVOIDANCE  # noqa: E402
 
@@ -284,7 +284,7 @@ class ScenarioTab:
         self.form.get("vision_radius").enabled = vals["vision"] != "none"
         self.form.get("vision_check").visible = vals["world_kind"] != "grid" and bool(vals["fow"]) and bool(vals["los"])
         self.form.get("edit_at").visible = vals["changes"] == "slow_edit"
-        rocks = vals["world_kind"] != "grid" and vals["map_kind"] == "asteroids"
+        rocks = vals["world_kind"] != "grid" and vals["map_kind"] in ASTEROID_MAPS
         self.form.get("asteroid_speed").visible = rocks
         self.form.get("moving_frac").visible = rocks
         self.form.get("starts").enabled = int(vals["groups"]) <= 1
