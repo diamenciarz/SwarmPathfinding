@@ -36,6 +36,10 @@ def slot_fraction(rank: int) -> float:
 class PortalRoute:
     def __init__(self, portals: list, t_plan: float, tail: Vec2, slot: float, start: Vec2 | None = None):
         self.portals = [(np.asarray(p, float), np.asarray(q, float), np.asarray(va, float), np.asarray(vb, float)) for p, q, va, vb, *_ in portals]
+        # Optional 6th field: a point on the far side of the portal (moving with
+        # its first end), for portals whose far side is not where the next
+        # target lies (into and out of a concave rock's pocket).
+        self.far = [np.asarray(x[5], float) if len(x) > 5 and x[5] is not None else None for x in portals]
         self.t_plan = t_plan
         self.tail = np.array([tail.x, tail.y])
         self.slot = slot
@@ -110,6 +114,9 @@ class PortalRoute:
         while self.k < len(self.portals):
             p, q = self.ends(self.k, now)
             target = self.slot_point(self.k + 1, now) if self.k + 1 < len(self.portals) else self.tail
+            far = self.far[self.k]
+            if far is not None:
+                target = far + self.portals[self.k][2] * (now - self.t_plan)
             if np.linalg.norm(x - (p + (q - p) * self.slot)) < eps or _beyond(x, p, q, target):
                 self.k += 1
             else:

@@ -1,6 +1,10 @@
 """Gap graph: plan which gaps between rocks to pass, not which corners to touch.
 
 Built for sparse fields of convex rocks (docs/07-ship-swarm-architecture.md).
+Concave rocks (a U, an S, a cave, a tunnelled giant) are seen as their convex
+hull, and the free space between hull and rock gets a small triangle mesh whose
+edges are gaps too, so routes lead into bays and down tunnels
+(docs/09-concave-rocks.md).
 
 1. Every remembered rock is coasted to "now" along its last velocity, grown
    by its age uncertainty and by the ship radius (plus a little clearance).
@@ -45,6 +49,7 @@ from shapely.geometry import LineString, MultiPoint, Point
 
 from swarmpathfinding.core.belief import BeliefMap, planning_polygon
 from swarmpathfinding.core.capabilities import adapted, cannot, designed
+from swarmpathfinding.core.convex import is_convex
 from swarmpathfinding.core.geom import Vec2
 from swarmpathfinding.core.protocols import BasePathfinder, EmptyDebugLayer
 from swarmpathfinding.core.registry import register
@@ -68,6 +73,7 @@ HEADWAY = LANE / CRUISE  # seconds one ship occupies a lane of a gap (~0.2 s)
 TRAFFIC_WINDOW = 4.0  # bookings older than this (relative to a ship's own time) are ignored
 GOAL = -1  # node id of the goal in the search
 JOIN_SLACK = 0.1  # a ship joins a highway at once when it is within 10% of a lower bound on any route
+DELAUNAY, POCKET, MOUTH = 0, 1, 2  # Gap.kind
 
 
 @dataclass(slots=True)
@@ -80,6 +86,8 @@ class Gap:
     width: float = 0.0
     built: bool = False  # geometry is worked out lazily, when a search first reaches the gap
     checked: bool = False  # lazily checked against third rocks
+    kind: int = 0  # DELAUNAY, POCKET (an edge inside a concave rock's pocket) or MOUTH (pocket to outside)
+    out: np.ndarray | None = None  # MOUTH: unit normal pointing out of the rock's hull
 
     @property
     def open(self) -> bool:
@@ -91,15 +99,22 @@ class Gap:
 
 
 def _rock_shapes(belief: BeliefMap, radius: float, now: float):
-    """(ids, shapes, velocities, signatures) of every remembered rock at `now`,
-    grown by the ship radius + MARGIN (and by its age uncertainty).
+    """(ids, shapes, velocities, signatures, solids, pockets) of every remembered
+    rock at `now`, grown by the ship radius + MARGIN (and by its age uncertainty).
 
-    The grown outline of a record is cached and only translated along its
-    drift at later times, so a rebuild does not re-buffer a hundred polygons.
+    `shapes` are what the triangulation sees: the grown rock itself, or for a
+    concave rock its convex hull (docs/09-concave-rocks.md). `solids` are the
+    grown rocks themselves (the same object for convex rocks) and `pockets`,
+    per rock, the free space between hull and rock as triangles ((k, 3, 2)
+    arrays, one per pocket; empty for convex rocks).
+
+    The grown outline of a record (and a concave rock's hull and pocket
+    triangles) is cached and only translated along its drift at later times,
+    so a rebuild does not re-buffer a hundred polygons or re-mesh a pocket.
     A record's signature changes when the rock is seen somewhere new, and its
     uncertainty bucket when it has been out of sight for another 0.25 s."""
     cache = belief.derived.setdefault("gap_shapes", {})
-    ids, shapes, vels, sigs = [], [], [], []
+    ids, shapes, vels, sigs, solids, pockets = [], [], [], [], [], []
     for rec in belief.obstacles.values():
         if len(rec.vertices) < 3:
             continue
@@ -112,22 +127,95 @@ def _rock_shapes(belief: BeliefMap, radius: float, now: float):
         hit = cache.get(rec.id)
         if hit is None or hit[0] != sig or hit[1] != radius:
             base = planning_polygon(rec, t0, coast=False).buffer(radius + MARGIN, quad_segs=2)
-            hit = (sig, radius, base, t0)
+            concave = not is_convex(np.array([(v.x, v.y) for v in rec.vertices]))
+            hull, tris = (base, []) if not concave or base.is_empty else _hull_and_pockets(base)
+            hit = (sig, radius, base, t0, hull, tris)
             cache[rec.id] = hit
-        base, t_ref = hit[2], hit[3]
+        base, t_ref, hull, tris = hit[2], hit[3], hit[4], hit[5]
         if base.is_empty:
             continue
         dt = now - t_ref
-        shape = shapely.transform(base, lambda c, d=(vx * dt, vy * dt): c + d) if (vx or vy) and dt != 0 else base
+        moved = (vx or vy) and dt != 0
+        d = (vx * dt, vy * dt)
+        solid = shapely.transform(base, lambda c, d=d: c + d) if moved else base
+        shape = solid if hull is base else (shapely.transform(hull, lambda c, d=d: c + d) if moved else hull)
+        tris = [t + np.array(d) for t in tris] if moved else tris
         grow = rec.uncertainty(now)
         bucket = round(grow * 4) / 4
         if bucket > 0:
-            shape = shape.buffer(bucket, quad_segs=1)
+            if shape is solid:
+                shape = solid = solid.buffer(bucket, quad_segs=1)
+            else:
+                solid = solid.buffer(bucket, quad_segs=1)
+                shape, tris = _hull_and_pockets(solid)
         ids.append(rec.id)
         shapes.append(shape)
         vels.append((vx, vy))
         sigs.append((sig, bucket))
-    return ids, shapes, vels, sigs
+        solids.append(solid)
+        pockets.append(tris)
+    return ids, shapes, vels, sigs, solids, pockets
+
+
+def _cluster_concave(shapes: list, solids: list, pockets: list) -> set[int]:
+    """Rocks that overlap a concave rock's hull (a pebble in its bay, or the
+    other half of an asteroid cut by a tunnel) form one cluster with it: every
+    member's shape becomes the hull of all their rocks, and the cluster's
+    pockets (that hull minus all of them) go to its first member. Without
+    this, two overlapping hulls each claimed the tunnel between them and
+    neither pocket led anywhere. Changes the lists in place; returns the
+    indices of rocks in clusters of two or more."""
+    concave = [i for i, t in enumerate(pockets) if shapes[i] is not solids[i]]
+    if not concave:
+        return set()
+    tree = shapely.STRtree(shapes)
+    parent = list(range(len(shapes)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in concave:
+        for j in tree.query(shapes[i], predicate="intersects"):
+            j = int(j)
+            if j != i and shapes[j].intersection(shapes[i]).area > 1e-6:
+                parent[root(j)] = root(i)
+    groups: dict[int, list[int]] = {}
+    for i in range(len(shapes)):
+        groups.setdefault(root(i), []).append(i)
+    out: set[int] = set()
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        hull, tris = _hull_and_pockets(shapely.union_all([solids[m] for m in members]))
+        for m in members:
+            shapes[m] = hull
+            pockets[m] = []
+        pockets[members[0]] = tris
+        out.update(members)
+    return out
+
+
+POCKET_MIN_AREA = 0.05  # bays smaller than this (in grown space) are ignored
+
+
+def _hull_and_pockets(solid):
+    """A grown concave rock's convex hull, and the free space between the two
+    (its bays and tunnels) as constrained-Delaunay triangles, one (k, 3, 2)
+    array per pocket. A bay narrower than a ship has already vanished: the
+    rock is grown by the ship radius."""
+    hull = solid.convex_hull
+    out = []
+    for part in shapely.get_parts(hull.difference(solid)):
+        if part.geom_type != "Polygon" or part.area < POCKET_MIN_AREA:
+            continue
+        tris = shapely.get_parts(shapely.constrained_delaunay_triangles(part))
+        arr = np.array([np.asarray(t.exterior.coords)[:3] for t in tris if t.area > 1e-9], dtype=float)
+        if len(arr):
+            out.append(arr)
+    return hull, out
 
 
 class GapGraph:
@@ -138,10 +226,14 @@ class GapGraph:
         self.radius = radius
         w, h = float(belief.width), float(belief.height)
         self.width, self.height = w, h
-        ids, shapes, vels, sigs = _rock_shapes(belief, radius, now)
+        ids, shapes, vels, sigs, solids, pockets = _rock_shapes(belief, radius, now)
+        self.solids = solids  # the grown rocks themselves (shapes are hulls for concave rocks)
         self.sig = dict(zip(ids, sigs))  # rock id -> (record signature, uncertainty bucket)
         self.n_rocks = len(shapes)
+        clustered = _cluster_concave(shapes, solids, pockets)
         sites = [tuple(c) for c in shapely.get_coordinates(shapely.centroid(shapes))] if shapes else []
+        for i in clustered:  # members share one hull: give each its own site, inside its rock
+            sites[i] = tuple(shapely.get_coordinates(solids[i].representative_point())[0])
         # border sites (no shape): corners plus every BORDER_STEP
         k_border = 0
         for x0, y0, x1, y1 in ((0, 0, w, 0), (w, 0, w, h), (w, h, 0, h), (0, h, 0, 0)):
@@ -202,8 +294,12 @@ class GapGraph:
             self.old_fields = dict(list({**prev.old_fields, **prev.fields}.items())[-32:])
             prev.old_fields = {}  # (so old graphs are not kept alive in a chain)
         self._split: dict = {}
+        self.n_tri = len(self.faces)  # Delaunay triangles; pocket triangles come after
         if prev is not None:
             self._inherit(prev)
+        self.pocket_tris: list[np.ndarray] = []  # for drawing: every pocket's triangles
+        if any(len(t) for t in pockets):
+            self._add_pockets(pockets)
 
     def _inherit(self, prev: GapGraph) -> None:
         """Only re-measure what changed: a gap whose two rocks are the same
@@ -237,6 +333,69 @@ class GapGraph:
             gap.width = max(0.0, old.width + float(np.linalg.norm(q2 - p2) - np.linalg.norm(q - p)))
             if gap.width < 1e-3:
                 gap.p = gap.q = None
+
+    def _add_pockets(self, pockets: list) -> None:
+        """Hook each concave rock's pockets into the graph (docs/09). Every
+        pocket triangle becomes a face; an edge two pocket triangles share is
+        a POCKET gap, and an edge on the hull (where the pocket opens to the
+        outside) is a MOUTH gap, which also belongs to the Delaunay triangles
+        just outside it. Goal fields, traffic and portal steering then run
+        through bays and tunnels exactly as through gaps between rocks. Gap
+        ids are (rock id, "pocket k edge ..."), stable while the rock's shape is."""
+        outside = self.face_tree
+        for i, tris_list in enumerate(pockets):
+            if not tris_list:
+                continue
+            hull_ring = self.shapes[i].exterior
+            solid = self.solids[i]
+            rock = self.ids[i]
+            for k, tris in enumerate(tris_list):
+                self.pocket_tris.append(tris)
+                first = len(self.faces)
+                edges: dict = {}
+                for t, tri in enumerate(tris):
+                    f = first + t
+                    self.faces.append((i, i, i))
+                    self.face_gaps.append([])
+                    self.face_polys.append(shapely.Polygon(tri))
+                    for u, v in ((0, 1), (1, 2), (2, 0)):
+                        a, b = tuple(np.round(tri[u], 6)), tuple(np.round(tri[v], 6))
+                        edges.setdefault((min(a, b), max(a, b)), []).append((f, tri[u], tri[v], tri[3 - u - v]))
+                for n_edge, (key, owners) in enumerate(sorted(edges.items())):
+                    f, p, q, third = owners[0]
+                    mid = (p + q) * 0.5
+                    if len(owners) == 2:
+                        kind = POCKET
+                    elif hull_ring.distance(shapely.Point(mid)) < 1e-6:
+                        kind = MOUTH
+                    else:
+                        continue  # against the rock: a wall
+                    g = len(self.gaps)
+                    gap = Gap(i, i, kind=kind, built=True)
+                    gap.p, gap.q = np.array(p, float), np.array(q, float)
+                    gap.width = min(float(np.linalg.norm(q - p)), 2.0 * float(solid.distance(shapely.Point(mid))))
+                    if gap.width < 1e-3:
+                        gap.p = gap.q = None
+                    gap.faces = [o[0] for o in owners]
+                    for o in owners:
+                        self.face_gaps[o[0]].append(g)
+                    if kind == MOUTH:
+                        e = q - p
+                        out_dir = np.array([e[1], -e[0]]) / max(float(np.linalg.norm(e)), 1e-9)
+                        if float(out_dir @ (third - mid)) > 0:
+                            out_dir = -out_dir  # away from the pocket triangle
+                        gap.out = out_dir
+                    if kind == MOUTH and outside is not None:
+                        # the Delaunay triangles just outside the mouth also lead through it
+                        probes = [shapely.Point(*(p + (q - p) * u + out_dir * 0.05)) for u in (0.2, 0.5, 0.8)]
+                        for hit in sorted({int(h) for pt in probes for h in outside.query(pt, predicate="intersects")}):
+                            gap.faces.append(hit)
+                            self.face_gaps[hit].append(g)
+                    self.gaps.append(gap)
+                    tag = (rock, f"pocket{k}:{n_edge}")
+                    self.key_of.append(tag)
+                    self.index_of[tag] = g
+        self.face_tree = shapely.STRtree(self.face_polys)
 
     def _build(self, gap: Gap) -> Gap:
         gap.built = True
@@ -276,10 +435,14 @@ class GapGraph:
     # ---------------------------------------------------------------- queries
 
     def locate(self, pt: np.ndarray) -> int | None:
+        """The face holding pt: a pocket triangle if pt is in a concave rock's
+        bay or tunnel (Delaunay triangles cover the rock's hull too)."""
         if self.face_tree is None:
             return None
         hits = self.face_tree.query(Point(pt), predicate="intersects")
-        return int(hits[0]) if len(hits) else None
+        if not len(hits):
+            return None
+        return int(max(hits)) if int(max(hits)) >= self.n_tri else int(hits[0])
 
     def line_clear(self, a: np.ndarray, b: np.ndarray) -> bool:
         """Can a ship fly straight from a to b without touching a remembered
@@ -295,7 +458,7 @@ class GapGraph:
         """Rock i grown by a little less than the ship radius (MARGIN shaved off, and 0.05)."""
         hit = self._cores.get(i)
         if hit is None:
-            hit = self._cores[i] = self.shapes[i].buffer(-(MARGIN + 0.05), quad_segs=1)
+            hit = self._cores[i] = self.solids[i].buffer(-(MARGIN + 0.05), quad_segs=1)
         return hit
 
     def crossable(self, face: int, g: int, g2: int) -> bool:
@@ -305,6 +468,8 @@ class GapGraph:
         rock against the map border, or a long rock lying across the
         triangle), it splits the triangle and the way is shut."""
         ga, gb = self.gaps[g], self.gaps[g2]
+        if face >= self.n_tri or ga.kind or gb.kind:
+            return True  # pocket triangles hold no rock corner; a mouth is entered from outside the hull
         shared = {ga.a, ga.b} & {gb.a, gb.b}
         if len(shared) != 1:
             return True
@@ -321,11 +486,17 @@ class GapGraph:
     def side_face(self, g: int, pt: np.ndarray) -> int | None:
         """The triangle of gap g on pt's side of it."""
         gap = self.gaps[g]
+        if gap.kind != DELAUNAY:
+            return None  # pocket and mouth gaps: carried highways stop there
         a, b = self.sites[gap.a], self.sites[gap.b]
         e = b - a
         want = e[0] * (pt[1] - a[1]) - e[1] * (pt[0] - a[0])
         for f in gap.faces:
-            third = next(v for v in self.faces[f] if v not in (gap.a, gap.b))
+            if f >= self.n_tri:
+                continue
+            third = next((v for v in self.faces[f] if v not in (gap.a, gap.b)), None)
+            if third is None:
+                continue
             o = self.sites[third]
             side = e[0] * (o[1] - a[1]) - e[1] * (o[0] - a[0])
             if side * want > 0:
@@ -348,7 +519,11 @@ class GapGraph:
             gap.checked = True
             if self.tree is not None:
                 seg = LineString([gap.p, gap.q])
-                others = [self.shapes[int(i)] for i in self.tree.query(seg, predicate="intersects") if int(i) not in (gap.a, gap.b)]
+                # A pocket edge is tested against the rocks themselves: the hull
+                # of its own cluster covers it by design.
+                pool = self.solids if gap.kind else self.shapes
+                others = [pool[int(i)] for i in self.tree.query(seg, predicate="intersects") if int(i) not in (gap.a, gap.b)]
+                others = [o for o in others if o.intersection(seg).length > 1e-6] if gap.kind else others
                 if others:
                     # A third rock lies across the gap: keep the widest stretch it
                     # leaves free. Closing the whole gap instead sealed off long
@@ -429,6 +604,28 @@ def _closest(gap: Gap, x: np.ndarray) -> np.ndarray:
         return p.copy()
     u = min(0.9, max(0.1, float((x - p) @ d) / n2))
     return p + d * u
+
+
+def _drop_slivers(graph: GapGraph, chain: list[int]) -> list[int]:
+    """Pocket meshes have fans of thin triangles where a rounded rock corner
+    meets a mouth: the route then crosses several nearly identical edges in a
+    row, and a ship can't tell which side of each it is on. Keep only the last
+    of a run of pocket edges whose ends are all within SLIVER of the next one's."""
+    if not any(graph.gaps[g].kind for g in chain):
+        return chain
+    out: list[int] = []
+    for k, g in enumerate(chain):
+        gap = graph.gaps[g]
+        if gap.kind == POCKET and k + 1 < len(chain) and graph.gaps[chain[k + 1]].kind:
+            nxt = graph.gaps[chain[k + 1]]
+            ends = (gap.p, gap.q)
+            if all(min(float(np.linalg.norm(e - nxt.p)), float(np.linalg.norm(e - nxt.q))) < SLIVER for e in ends):
+                continue
+        out.append(g)
+    return out
+
+
+SLIVER = 0.8  # pocket edges whose both ends are this close to the next edge's are merged into it
 
 
 _GRAPHS: dict[int, tuple[tuple, GapGraph]] = {}
@@ -573,7 +770,7 @@ class GapGraphPlanner(BasePathfinder):
     overlays = ("gaps by width (red = closed; only gaps a search looked at)", "chosen gaps", "highways: routes found so far, reused by later ships (magenta)", "this search: gaps it looked at (white dots)", "gap traffic: ships due / lanes (orange = over)")
     frees_start = False
     capabilities = {
-        ("world", "continuous"): designed("sparse convex rocks: a route is the list of gaps to pass"),
+        ("world", "continuous"): designed("sparse rocks: a route is the list of gaps to pass; concave rocks' bays and tunnels are meshed"),
         ("world", "grid"): cannot("merged grid walls are concave masses, not rocks; use a grid planner"),
         ("knowledge", "fog"): designed("unknown space is open: once the goal is in clear view the route is a straight line"),
         ("changes", "slow_edit"): adapted("the graph is rebuilt after the edit; highways keep their unchanged parts"),
@@ -853,9 +1050,24 @@ class GapGraphPlanner(BasePathfinder):
 
     def _result(self, chain, start, goal, graph, extra, expansions, t0, truncated) -> PathResult:
         portals = []
-        for g in chain:
+        fg = graph.locate(np.array([goal.x, goal.y]))
+        chain = _drop_slivers(graph, chain)
+        for k, g in enumerate(chain):
             gap = graph.gaps[g]
-            portals.append((gap.p.copy(), gap.q.copy(), graph.vels[gap.a].copy(), graph.vels[gap.b].copy(), gap.width))
+            far = None
+            if gap.kind:
+                # Pocket and mouth gaps: which side is "through" can't be read off
+                # the next target (round a bay's corner the next gap lies on the
+                # near side of the mouth's line), so name a point on the far side.
+                nxt = set(graph.gaps[chain[k + 1]].faces) if k + 1 < len(chain) else {fg}
+                entered = [f for f in gap.faces if f in nxt]
+                mid = (gap.p + gap.q) * 0.5
+                if gap.kind == MOUTH:
+                    inward = bool(entered) and entered[0] >= graph.n_tri
+                    far = mid + gap.out * (-0.5 if inward else 0.5)
+                elif entered:
+                    far = np.asarray(graph.face_polys[entered[0]].centroid.coords[0], float)
+            portals.append((gap.p.copy(), gap.q.copy(), graph.vels[gap.a].copy(), graph.vels[gap.b].copy(), gap.width, far))
         extra["portals"] = portals
         extra["chain"] = list(chain)
         extra["truncated"] = truncated
@@ -878,6 +1090,16 @@ class GapGraphPlanner(BasePathfinder):
         if graph is None:
             return
         layer = pygame.Surface(surface.get_size(), pygame.SRCALPHA)
+        # Concave rocks (docs/09): the hull the triangulation sees (yellow) and
+        # the pocket meshes inside it (purple); mouths are drawn thicker below.
+        for i in range(graph.n_rocks):
+            if graph.shapes[i] is not graph.solids[i] and graph.shapes[i].geom_type == "Polygon":
+                ring = [camera.local(Vec2(float(x), float(y))) for x, y in graph.shapes[i].exterior.coords]
+                pygame.draw.lines(layer, (255, 209, 102, 110), True, ring, 1)
+        for tris in graph.pocket_tris:
+            for tri in tris:
+                pts = [camera.local(Vec2(float(x), float(y))) for x, y in tri]
+                pygame.draw.lines(layer, (199, 125, 255, 70), True, pts, 1)
         for gap in graph.gaps:
             if gap.a >= graph.n_rocks and gap.b >= graph.n_rocks and graph._same_side(gap.a, gap.b):
                 continue  # along the map edge
@@ -889,7 +1111,9 @@ class GapGraphPlanner(BasePathfinder):
                 continue
             t = min(1.0, gap.width / WIDE)
             color = (int(235 - 135 * t), int(120 + 100 * t), 90, 150)
-            pygame.draw.line(layer, color, camera.local(Vec2(*gap.p)), camera.local(Vec2(*gap.q)), 2)
+            if gap.kind == POCKET:
+                color = (199, 125, 255, 120)
+            pygame.draw.line(layer, color, camera.local(Vec2(*gap.p)), camera.local(Vec2(*gap.q)), 4 if gap.kind == MOUTH else 2)
         surface.blit(layer, (0, 0))
         for p, q, *_ in ex.get("portals", []):
             pygame.draw.line(surface, (90, 230, 255), camera.local(Vec2(*p)), camera.local(Vec2(*q)), 4)

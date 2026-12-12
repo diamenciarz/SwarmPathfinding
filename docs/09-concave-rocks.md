@@ -131,3 +131,24 @@ The lab debug view gets one more layer: unknown parts of a hull hatched, the see
 - The gap graph still routes through concave rocks; that is step 2.
 
 ![caves map](img/caves-map-astar.png)
+
+**Step 2 done (2026-12-12).** The gap graph now handles concave rocks.
+
+- Each concave rock is triangulated as its convex hull. The free space between the hull and the rock is meshed once per shape and moved along with drift. Its inner edges are `POCKET` gaps, and its edges on the hull are `MOUTH` gaps, which also belong to the Delaunay triangles just outside.
+- Rocks whose shape overlaps a concave rock's hull join it as one cluster with one hull and shared pockets. This covers both halves of a tunnelled giant, and a pebble in a bay.
+- Goal fields, traffic queues and portal steering work through pockets unchanged.
+- Each pocket and mouth portal carries a point on its far side. A ship then knows when it has really passed a mouth, because round a bay's corner the next gap can lie on the near side of the mouth's line.
+- Runs of nearly identical sliver edges, where a rounded corner meets a mouth, are merged into one.
+- The lab overlay draws hulls in yellow, pocket triangles in purple and mouths thicker.
+
+| caves map, rollout, 4 seeds x 2 densities, 16 ships per run | omni | car |
+|---|---|---|
+| gap graph before step 2 | 38/128 | 40/128 |
+| gap graph now | 127/128 | 127/128 |
+| weighted A* | 128/128 | 128/128 |
+
+- The two misses are a ship at a tight gap between pebbles and a car at a hull corner. Neither is inside a concave rock.
+- On the plain asteroid field the gap graph's results are identical to before: omni 64/64, cars 64/64, same rock hits.
+- Route queries into the U, S, cave and tunnelled giant are clear of rock, and take 6-15 ms on a fresh graph.
+
+![gap graph on caves](img/caves-map-gapgraph.png)
