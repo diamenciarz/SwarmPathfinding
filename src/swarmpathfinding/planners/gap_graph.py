@@ -694,8 +694,10 @@ class GoalField:
     def settled(self):
         return self.togo.keys()
 
-    def add(self, chain: list[int], ats: list[np.ndarray], exits: list[int], togo: list[float]) -> None:
-        for i, g in enumerate(chain):
+    def add(self, chain: list[int], ats: list[np.ndarray], exits: list[int], togo: list[float], n: int | None = None) -> None:
+        """Store the first n gaps of a route (all by default). Each points at
+        the next gap of the whole chain, and the chain's last gap at the goal."""
+        for i, g in enumerate(chain[: len(chain) if n is None else n]):
             if g in self.togo and self.togo[g] <= togo[i] + 1e-9:
                 continue
             self.togo[g] = togo[i]
@@ -868,8 +870,10 @@ class GapGraphPlanner(BasePathfinder):
         if not jammed[0]:
             # Met no traffic: the route is optimal for the map the fleet knows,
             # so later ships may join it as a highway.
+            # (a joined highway is already stored; only the new part before it is added,
+            # pointing on into the highway)
             n_new = len(chain) if joined is None else chain.index(joined)
-            field.add(chain[:n_new], ats[:n_new], exits[:n_new], [total - c for c in costs[:n_new]])
+            field.add(chain, ats, exits, [total - c for c in costs], n_new)
         self._book(traffic, me, chain, due, key_of, now)
         return self._result(chain, start, goal, graph, extra, expansions, t0, False)
 
