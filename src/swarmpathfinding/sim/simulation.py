@@ -44,7 +44,13 @@ from swarmpathfinding.physics.chassis import (
     make_chassis,
 )
 from swarmpathfinding.sim.portal import PortalRoute, slot_fraction
-from swarmpathfinding.sim.visibility import GridVisionCache, VisionView, vision_pieces
+from swarmpathfinding.sim.visibility import (
+    GridVisionCache,
+    RockOutlines,
+    VisionView,
+    sampled_in_view,
+    vision_pieces,
+)
 from swarmpathfinding.worlds.continuous import ContinuousWorld, PolygonObstacle
 from swarmpathfinding.worlds.grid import GridWorld
 
@@ -112,6 +118,12 @@ class SimConfig:
     rollout_s: float = 1.5
     # Cars may back up (three-point turns, and reverse candidates in rollouts).
     car_reverse: bool = True
+    # How the fleet decides which rocks it sees under fog in polygon worlds
+    # (the host's job in a networked game): "sampled" tests points along the
+    # rocks' eye-facing edges for a clear sight line (cheap, misses ~2% of
+    # sightings: slivers thinner than 0.5); "exact" clips every vision cone by
+    # the rocks' shadows. The fog picture is drawn exactly either way.
+    vision_check: str = "sampled"
 
     def with_(self, **kwargs: Any) -> SimConfig:
         return replace(self, **kwargs)
@@ -161,7 +173,12 @@ class Simulation:
         self.movers: dict = {}
         self.obstacle_bodies: dict = {}
         self.vision_cache = GridVisionCache()
-        self.visible: np.ndarray | None = None
+        self._visible: np.ndarray | None = None
+        self._picture: tuple | None = None  # (VisionView, time) not yet painted into the fog map
+        # Paint the fog picture at every look (the lab, which draws it). Headless
+        # runs leave it off: the fog map is drawing-only in polygon worlds, so it
+        # is only painted when something reads `visible`.
+        self.draw_fog = False
         self.vision: VisionView | None = None
         self.seen_ids: set[str] = set()
         self.truth_gen = -1
@@ -365,7 +382,15 @@ class Simulation:
         blockers = None
         if isinstance(world, ContinuousWorld) and c.los:
             blockers = [obs.polygon for obs in world.obstacles]  # rocks hide what is behind them
-        self.vision = VisionView(vision_pieces(agents, blockers)) if c.vision != "none" else None
+        sampled = (
+            c.vision_check == "sampled" and c.fow and c.los and c.vision != "none" and isinstance(world, ContinuousWorld)
+        )
+        if c.vision == "none":
+            self.vision = None
+        elif sampled:
+            self.vision = VisionView.lazy(agents, blockers)  # clipped only if drawn
+        else:
+            self.vision = VisionView(vision_pieces(agents, blockers))
         if isinstance(world, GridWorld):
             if not c.fow:
                 if world.generation != self.truth_gen:
@@ -389,12 +414,26 @@ class Simulation:
             self.seen_ids = live
             return
         view = self.vision if self.vision is not None else VisionView([])
-        self.visible = view.raster(belief.width, belief.height)
-        if self.visible.any():
-            belief.occupancy[self.visible & (belief.occupancy < 0)] = 0
-            belief.seen_time[self.visible] = self.now
+        # The host's share: which rocks are in view, and which remembered
+        # ghosts sit in plain view. The fog picture (cells in view, the
+        # explored map) is drawing-only here; see `fog_picture`.
+        self._picture = (view, self.now)  # an unpainted earlier look is dropped
+        if self.draw_fog:
+            self.fog_picture()
         seen: set[str] = set()
-        if not view.empty:
+        if sampled:
+            # ghost candidates first: records not re-seen keep their identity
+            cands = [rec for rec in belief.obstacles.values() if len(rec.vertices) >= 3]
+            pts = [_ghost_centroid(belief, rec, self.now) for rec in cands]
+            hit, ghost_hit = sampled_in_view(agents, RockOutlines(blockers), pts)
+            for obs, h in zip(world.obstacles, hit.tolist()):
+                if h:
+                    seen.add(obs.id)
+                    belief.observe_obstacle(_record(obs, self.now))
+            for rec, h in zip(cands, ghost_hit.tolist()):
+                if h and rec.id not in seen:
+                    belief.forget_obstacle(rec.id)
+        elif not view.empty:
             # 0.05: with shadows the visible area only touches a rock's front face
             near = view.near([obs.polygon for obs in world.obstacles], 0.05)
             for obs, hit in zip(world.obstacles, near.tolist()):
@@ -415,6 +454,33 @@ class Simulation:
                 if hit:
                     belief.forget_obstacle(oid)
         self.seen_ids = seen
+
+    def fog_picture(self) -> None:
+        """Paint the latest look into the fog map: the cells in view now
+        (`visible`) and the explored / last-seen rasters. Planners never read
+        these in polygon worlds (they plan from the rock records), so this is
+        the client's drawing work, done only when something draws or reads it."""
+        if self._picture is None:
+            return
+        view, when = self._picture
+        self._picture = None
+        belief = self.scenario.belief
+        vis = view.raster(belief.width, belief.height)
+        self._visible = vis
+        if vis.any():
+            belief.occupancy[vis & (belief.occupancy < 0)] = 0
+            belief.seen_time[vis] = when
+
+    @property
+    def visible(self) -> np.ndarray | None:
+        """Cells in view at the last look (painting the fog picture if due)."""
+        self.fog_picture()
+        return self._visible
+
+    @visible.setter
+    def visible(self, value) -> None:
+        self._picture = None
+        self._visible = value
 
     @property
     def union(self):

@@ -17,7 +17,7 @@ from swarmpathfinding.sim.simulation import SimConfig, Simulation
 SHIPS = SimConfig(
     world_kind="polygon", map_kind="asteroids", chassis="omni", n_agents=30, groups=2, seed=2,
     fow=True, los=True, vision="cone", vision_radius=10.0, avoidance="rollout", moving_frac=0.5,
-    planner="gap_graph", check_every_s=0.5,
+    planner="gap_graph", check_every_s=0.5, vision_check="exact",
 )
 
 
@@ -50,6 +50,7 @@ def threads(request, monkeypatch):
 )
 def test_simulation_matches_old_code_step_for_step(cfg, threads, monkeypatch):
     new, old = Simulation(cfg), _legacy_sim(cfg)
+    new.draw_fog = True  # paint every look into the fog map, as the old code did
     new_rocks = av.Rocks.from_belief
     for step in range(120):
         new.step(1 / 30, sync_plans=True)
@@ -68,6 +69,22 @@ def test_simulation_matches_old_code_step_for_step(cfg, threads, monkeypatch):
             # the drawn union covers the same area (it is unioned in chunks now)
             u, v = new.union, old.union
             assert shapely.area(shapely.symmetric_difference(u, v)) < 1e-9 * max(v.area, 1.0), where
+
+
+def test_headless_ships_do_the_same_without_painting_fog():
+    """The fog picture is drawing-only: skipping it changes nothing the ships do."""
+    painted, plain = Simulation(SHIPS), Simulation(SHIPS)
+    painted.draw_fog = True
+    for step in range(120):
+        painted.step(1 / 30, sync_plans=True)
+        plain.step(1 / 30, sync_plans=True)
+        assert [(s.pos.x, s.pos.y, s.heading) for s in painted.scenario.agents] == [
+            (s.pos.x, s.pos.y, s.heading) for s in plain.scenario.agents
+        ], step
+        assert painted.scenario.belief.obstacles == plain.scenario.belief.obstacles
+        assert painted.seen_ids == plain.seen_ids
+    assert plain._picture is not None  # the last look is still waiting to be painted
+    assert _same(plain.visible, painted.visible)  # and reading it paints it
 
 
 def test_shadow_clipping_is_bit_identical(threads):

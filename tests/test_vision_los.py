@@ -59,6 +59,7 @@ def test_swarm_does_not_learn_rocks_hidden_behind_rocks():
         sim.reveal()
         assert set(sc.belief.obstacles) == expect
         # the fog raster agrees: the cell behind both rocks stays unknown with LOS
+        sim.fog_picture()  # drawing-only, painted on demand
         assert (sc.belief.occupancy[5, 15] == -1) == los
 
 

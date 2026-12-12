@@ -84,6 +84,7 @@ FORM_KEYS = (
     "vision",
     "vision_radius",
     "los",
+    "vision_check",
     "changes",
     "edit_at",
     "avoidance",
@@ -199,6 +200,7 @@ class ScenarioTab:
             Cycle("vision", "Vision", ["circle", "cone", "none"], 0, section="Swarm"),
             Slider("vision_radius", "Vision radius", 2.0, 16.0, 6.0, section="Swarm"),
             Check("los", "Vision blocked by walls / rocks", True, section="Swarm"),
+            Cycle("vision_check", "Rock sighting", ["sampled", "exact"], 0, section="Swarm", display={"sampled": "sampled (fast)", "exact": "exact"}),
             Cycle(
                 "changes",
                 "Changes",
@@ -280,6 +282,7 @@ class ScenarioTab:
         self.form.get("density").visible = vals["map_kind"] in DENSITY_MAPS
         self.form.get("chassis").enabled = vals["world_kind"] != "grid"
         self.form.get("vision_radius").enabled = vals["vision"] != "none"
+        self.form.get("vision_check").visible = vals["world_kind"] != "grid" and bool(vals["fow"]) and bool(vals["los"])
         self.form.get("edit_at").visible = vals["changes"] == "slow_edit"
         rocks = vals["world_kind"] != "grid" and vals["map_kind"] == "asteroids"
         self.form.get("asteroid_speed").visible = rocks
