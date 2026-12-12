@@ -25,8 +25,11 @@ from swarmpathfinding.core.geom import Cell, Vec2
 from swarmpathfinding.core.plan_grid import plan_grid
 from swarmpathfinding.core.registry import create_planner, ensure_builtin_planners
 from swarmpathfinding.core.results import Budget, PathResult
-from swarmpathfinding.generators.scenarios import Scenario, apply_pending_edit, make_scenario
-from swarmpathfinding.physics.chassis import Chassis, ChassisDebug, ChassisParams, make_chassis
+from swarmpathfinding.generators.scenarios import (
+    Scenario,
+    apply_pending_edit,
+    make_scenario,
+)
 from swarmpathfinding.physics.bodies import (
     add_obstacle_body,
     attach_pymunk,
@@ -34,8 +37,14 @@ from swarmpathfinding.physics.bodies import (
     remove_obstacle_body,
     sync_mover_bodies,
 )
+from swarmpathfinding.physics.chassis import (
+    Chassis,
+    ChassisDebug,
+    ChassisParams,
+    make_chassis,
+)
 from swarmpathfinding.sim.portal import PortalRoute, slot_fraction
-from swarmpathfinding.sim.visibility import GridVisionCache, raster_visible, vision_union
+from swarmpathfinding.sim.visibility import GridVisionCache, VisionView, vision_pieces
 from swarmpathfinding.worlds.continuous import ContinuousWorld, PolygonObstacle
 from swarmpathfinding.worlds.grid import GridWorld
 
@@ -153,7 +162,7 @@ class Simulation:
         self.obstacle_bodies: dict = {}
         self.vision_cache = GridVisionCache()
         self.visible: np.ndarray | None = None
-        self.union = None
+        self.vision: VisionView | None = None
         self.seen_ids: set[str] = set()
         self.truth_gen = -1
         # per-agent planning state
@@ -248,7 +257,7 @@ class Simulation:
         self.next_churn = float(c.churn_s) if c.churn_s > 0 else math.inf
         self.vision_cache.clear()
         self.visible = None
-        self.union = None
+        self.vision = None
         self.seen_ids = set()
         self.truth_gen = -1
         self.now = 0.0
@@ -356,7 +365,7 @@ class Simulation:
         blockers = None
         if isinstance(world, ContinuousWorld) and c.los:
             blockers = [obs.polygon for obs in world.obstacles]  # rocks hide what is behind them
-        self.union = vision_union(agents, blockers) if c.vision != "none" else None
+        self.vision = VisionView(vision_pieces(agents, blockers)) if c.vision != "none" else None
         if isinstance(world, GridWorld):
             if not c.fow:
                 if world.generation != self.truth_gen:
@@ -379,26 +388,42 @@ class Simulation:
                 belief.forget_obstacle(oid)
             self.seen_ids = live
             return
-        union = self.union
-        self.visible = raster_visible(union, belief.width, belief.height)
+        view = self.vision if self.vision is not None else VisionView([])
+        self.visible = view.raster(belief.width, belief.height)
         if self.visible.any():
             belief.occupancy[self.visible & (belief.occupancy < 0)] = 0
             belief.seen_time[self.visible] = self.now
         seen: set[str] = set()
-        if union is not None and not union.is_empty:
-            for obs in world.obstacles:
-                # 0.05: with shadows the visible area only touches a rock's front face
-                if shapely.dwithin(union, obs.polygon, 0.05):
+        if not view.empty:
+            # 0.05: with shadows the visible area only touches a rock's front face
+            near = view.near([obs.polygon for obs in world.obstacles], 0.05)
+            for obs, hit in zip(world.obstacles, near.tolist()):
+                if hit:
                     seen.add(obs.id)
                     belief.observe_obstacle(_record(obs, self.now))
             # A remembered obstacle whose ghost sits in plain view but is not
             # actually there was deleted or moved away: forget it.
-            for ghost in belief.ghost_obstacles(self.now):
-                if ghost.id in seen or len(ghost.vertices) < 3:
+            ghosts, xs, ys = [], [], []
+            for rec in belief.obstacles.values():
+                if rec.id in seen or len(rec.vertices) < 3:
                     continue
-                if union.contains(Polygon([(v.x, v.y) for v in ghost.vertices]).centroid):
-                    belief.forget_obstacle(ghost.id)
+                c = _ghost_centroid(belief, rec, self.now)
+                ghosts.append(rec.id)
+                xs.append(c[0])
+                ys.append(c[1])
+            for oid, hit in zip(ghosts, view.contains_xy(xs, ys).tolist()):
+                if hit:
+                    belief.forget_obstacle(oid)
         self.seen_ids = seen
+
+    @property
+    def union(self):
+        """The union of everything in view (for drawing), built on first use."""
+        return None if self.vision is None else self.vision.union
+
+    @union.setter
+    def union(self, value) -> None:
+        self.vision = None if value is None else VisionView.fixed(value)
 
     # ------------------------------------------------------------------ planning
 
@@ -1044,6 +1069,18 @@ class Simulation:
             agent.look_at(point)
         self.stats.arrived_at.clear()
         self.replan_all(sync=sync)
+
+
+def _ghost_centroid(belief: BeliefMap, rec: ObstacleRecord, now: float) -> tuple[float, float]:
+    """Centroid of the record's coasted ghost: the outline's centroid (cached
+    per observed outline) moved along with it."""
+    cache = belief.derived.setdefault("ghost_centroids", {})
+    hit = cache.get(rec.id)
+    if hit is None or hit[0] is not rec.vertices:
+        c = Polygon([(v.x, v.y) for v in rec.vertices]).centroid
+        hit = cache[rec.id] = (rec.vertices, c.x - rec.position.x, c.y - rec.position.y)
+    pos = rec.ghost_position(now)
+    return pos.x + hit[1], pos.y + hit[2]
 
 
 def _record(obs: PolygonObstacle, now: float) -> ObstacleRecord:

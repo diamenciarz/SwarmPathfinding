@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Iterator
 
 from shapely.geometry import Point, Polygon
 
@@ -61,19 +61,7 @@ class ConeVision:
         return abs(diff) <= self.half_angle
 
     def footprint_polygon(self, origin: Vec2, heading: float) -> Polygon:
-        steps = 12
-        points = [(origin.x, origin.y)]
-        start = heading - self.half_angle
-        end = heading + self.half_angle
-        for i in range(steps + 1):
-            t = start + (end - start) * (i / steps)
-            points.append(
-                (
-                    origin.x + math.cos(t) * self.radius,
-                    origin.y + math.sin(t) * self.radius,
-                )
-            )
-        return Polygon(points)
+        return Polygon(cone_points(origin, heading, self.radius, self.half_angle))
 
     def visible_cells(
         self,
@@ -128,3 +116,14 @@ def make_vision(kind: str, radius: float = 6.0, half_angle_deg: float = 40.0):
 def _angle_diff(a: float, b: float) -> float:
     diff = (a - b + math.pi) % (2 * math.pi) - math.pi
     return diff
+
+
+def cone_points(origin: Vec2, heading: float, radius: float, half_angle: float, steps: int = 12) -> list[tuple[float, float]]:
+    """A vision cone's outline: the eye, then `steps` + 1 points along the arc."""
+    points = [(origin.x, origin.y)]
+    start = heading - half_angle
+    end = heading + half_angle
+    for i in range(steps + 1):
+        t = start + (end - start) * (i / steps)
+        points.append((origin.x + math.cos(t) * radius, origin.y + math.sin(t) * radius))
+    return points
