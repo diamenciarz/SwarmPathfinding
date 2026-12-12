@@ -88,3 +88,25 @@ def test_weighted_a_star_fleet_route_is_joined_and_repaired_after_a_change():
     third = planner.plan(belief, [START], GOAL, Budget(now=1.0, agent_id=2))
     assert routes.cut > 0
     assert third.success
+
+
+def test_joining_a_highway_never_stores_a_shortcut_to_the_goal():
+    # Regression: the new part of a route that joined a highway was stored as
+    # leading straight to the goal (its last gap pointed at GOAL, not at the
+    # highway), so later ships flew straight through rock.
+    import numpy as np
+
+    belief = _belief(CLUMP + [box(40, 10, 42, 34), box(40, 36, 42, 40)])
+    planner = GapGraphPlanner()
+    joined = 0
+    for k, (x, y) in enumerate([(12, 22), (12.5, 21), (11, 24), (13, 19.5), (11.5, 16), (10.8, 18)]):
+        res = planner.plan(belief, [Vec2(x, y)], GOAL, Budget(now=0.0, agent_id=k))
+        assert res.success
+        joined += res.extra.get("joined") is not None
+    assert joined
+    field, graph = res.extra["field"], res.extra["graph"]
+    gl = np.array([GOAL.x, GOAL.y])
+    fg = graph.locate(gl)
+    for g, nxt in field.nxt.items():
+        if nxt == -1:
+            assert fg in graph.gaps[g].faces or graph.line_clear(field.at[g], gl)
