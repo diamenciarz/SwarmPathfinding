@@ -21,6 +21,7 @@ import shapely
 from shapely.geometry import Point, Polygon, box
 
 from swarmpathfinding.core.belief import BeliefMap, ObstacleRecord
+from swarmpathfinding.core.convex import piece_polygons
 from swarmpathfinding.core.geom import Cell, Vec2
 from swarmpathfinding.core.plan_grid import plan_grid
 from swarmpathfinding.core.registry import create_planner, ensure_builtin_planners
@@ -60,6 +61,7 @@ ARRIVE_EPS = 0.5
 PLAN_BUDGET_MS = 8.0  # replanning time per step; the rest waits for the next step
 STUCK_S = 1.0  # a ship pinned this long replans from where it is
 RETRY_S = 0.5
+QUEUE_REACH = 4.0  # a ship touching a parked one counts as arrived with at most this much route left
 PARK_SLACK = 15.0  # a parked ship pushed this much farther from its goal by the arriving crowd plans again
 SIGHT_EVERY_S = 0.2  # how often a ship looks for a farther path point in clear view
 SIGHT_RANGE = 20.0  # ... up to this far ahead
@@ -206,6 +208,7 @@ class Simulation:
         self.chassis_state: dict[int, dict] = {}
         self.chassis_debug: dict[int, ChassisDebug] = {}
         self.stuck_s: dict[int, float] = {}
+        self.still_s: dict[int, float] = {}  # ship -> how long it has wanted to move but stood still
         self.next_check: dict[int, float] = {}
         self.next_vision = 0.0
         self.routes: dict[int, PortalRoute] = {}  # portal steering, for planners that return gaps
@@ -252,6 +255,7 @@ class Simulation:
         self.chassis_state = {a.id: {} for a in self.scenario.agents}
         self.chassis_debug = {}
         self.stuck_s = {}
+        self.still_s = {}
         self.avoid_prev = {}
         self.avoid_ms = 0.0
         self.avoid_frame = 0
@@ -380,8 +384,12 @@ class Simulation:
             self.next_vision = self.now + VISION_EVERY_S
         agents = sc.agents
         blockers = None
+        owner: list[int] | None = None  # blocker -> index of its rock in world.obstacles
         if isinstance(world, ContinuousWorld) and c.los:
-            blockers = [obs.polygon for obs in world.obstacles]  # rocks hide what is behind them
+            # Rocks hide what is behind them. Shadows and the sampled check need
+            # convex shapes, so a concave rock blocks as its convex pieces: a ship
+            # can see into a U's bay instead of the bay being in the rock's shadow.
+            blockers, owner = _convex_blockers(world)
         sampled = (
             c.vision_check == "sampled" and c.fow and c.los and c.vision != "none" and isinstance(world, ContinuousWorld)
         )
@@ -426,6 +434,10 @@ class Simulation:
             cands = [rec for rec in belief.obstacles.values() if len(rec.vertices) >= 3]
             pts = [_ghost_centroid(belief, rec, self.now) for rec in cands]
             hit, ghost_hit = sampled_in_view(agents, RockOutlines(blockers), pts)
+            if owner is not None and len(owner) != len(world.obstacles):
+                per_rock = np.zeros(len(world.obstacles), dtype=bool)
+                per_rock[np.asarray(owner, dtype=int)[hit]] = True
+                hit = per_rock
             for obs, h in zip(world.obstacles, hit.tolist()):
                 if h:
                     seen.add(obs.id)
@@ -761,8 +773,13 @@ class Simulation:
                 # (the usual RTS "bump an arrived unit" rule).
                 # Arrival also counts once the body covers the goal point, so the
                 # first agent there is not boxed out by neighbours 0.1 short of it.
-                if len(wps) == 1 and (agent.pos.dist(wps[0]) < max(agent.radius, end_eps) or self._touches_parked(agent, parked)):
+                # In a narrow tunnel the queue behind the parked ships bends round
+                # corners, so a ship still a few waypoints short counts too, once
+                # its route has at most QUEUE_REACH left.
+                if len(wps) == 1 and agent.pos.dist(wps[0]) < max(agent.radius, end_eps):
                     wps.pop(0)
+                elif self._touches_parked(agent, parked) and (len(wps) == 1 or _route_left(agent.pos, wps, QUEUE_REACH) <= QUEUE_REACH):
+                    wps.clear()
             if not wps:
                 res = self.results.get(agent.id)
                 if physical and res is not None and not res.success:
@@ -818,6 +835,13 @@ class Simulation:
                     if k in blocked:
                         wx, wy = float(pref[k, 0]), float(pref[k, 1])  # held still by a rock VO: judge by the route's wish
                     self._watch_stuck(agent, has_target[k], wx, wy, dt)
+                    # Held still against the route's wish (whatever avoidance said):
+                    # rollout avoidance may then take a move it can stop from.
+                    px, py = float(pref[k, 0]), float(pref[k, 1])
+                    if has_target[k] and px * px + py * py > 1.0 and agent.vel.length_sq() < 0.09:
+                        self.still_s[agent.id] = self.still_s.get(agent.id, 0.0) + dt
+                    else:
+                        self.still_s[agent.id] = 0.0
                 else:
                     agent.body.velocity = (vx, vy)
                 continue
@@ -861,9 +885,10 @@ class Simulation:
             gears = np.array([st.get("gear", 1) for st in states], dtype=float)
             rev_ts = np.array([st.get("rev_t", 0.0) for st in states])
             prev = np.array([self.avoid_prev.get(a.id, (0.0, 0.0)) for a in agents])
+            stalled = np.array([self.still_s.get(a.id, 0.0) >= av.STALL_S for a in agents])
             vel, dbg = av.rollout_step(pos, cur, pref, active, heads, steers, radius, chassis, rocks, debug_agent=focus_k, previous=prev, due=due,
                                        dirs=int(self.config.rollout_dirs), horizon=float(self.config.rollout_s),
-                                       gears=gears, rev_ts=rev_ts)
+                                       gears=gears, rev_ts=rev_ts, stalled=stalled)
         else:
             vel, dbg = av.lp_step(mode, pos, cur, pref, active, heads, radius, chassis, rocks, dt, debug_agent=focus_k, due=due)
         for k, a in enumerate(agents):
@@ -1137,13 +1162,43 @@ class Simulation:
         self.replan_all(sync=sync)
 
 
+def _route_left(pos: Vec2, wps: list[Vec2], cap: float) -> float:
+    """Length of the route from pos through wps (stops counting past cap)."""
+    total = 0.0
+    prev = pos
+    for w in wps:
+        total += prev.dist(w)
+        if total > cap:
+            return total
+        prev = w
+    return total
+
+
+def _convex_blockers(world: ContinuousWorld) -> tuple[list, list[int] | None]:
+    """The rocks as convex shapely polygons for vision, and which rock each one
+    belongs to (None when every rock is convex: one polygon per rock, as is)."""
+    polys = [obs.polygon for obs in world.obstacles]
+    out: list = []
+    owner: list[int] = []
+    for i, poly in enumerate(polys):
+        parts = piece_polygons(poly)
+        out.extend(parts)
+        owner.extend([i] * len(parts))
+    return (polys, None) if len(out) == len(polys) else (out, owner)
+
+
 def _ghost_centroid(belief: BeliefMap, rec: ObstacleRecord, now: float) -> tuple[float, float]:
     """Centroid of the record's coasted ghost: the outline's centroid (cached
-    per observed outline) moved along with it."""
+    per observed outline) moved along with it. For a concave rock whose
+    centroid lies outside it (in a U's bay) a point inside the rock is used,
+    so seeing into the empty bay does not make the fleet forget the rock."""
     cache = belief.derived.setdefault("ghost_centroids", {})
     hit = cache.get(rec.id)
     if hit is None or hit[0] is not rec.vertices:
-        c = Polygon([(v.x, v.y) for v in rec.vertices]).centroid
+        poly = Polygon([(v.x, v.y) for v in rec.vertices])
+        c = poly.centroid
+        if len(rec.vertices) > 3 and poly.is_valid and not poly.contains(c):
+            c = poly.representative_point()
         hit = cache[rec.id] = (rec.vertices, c.x - rec.position.x, c.y - rec.position.y)
     pos = rec.ghost_position(now)
     return pos.x + hit[1], pos.y + hit[2]

@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from swarmpathfinding.core.belief import GHOST_GROWTH, GHOST_MAX_GROWTH
+from swarmpathfinding.core.convex import convex_pieces, is_convex
 from swarmpathfinding.sim.orca import EPS, PERTURB, Line, _lp2, _lp3, orca_lines
 
 AVOIDANCE = ("none", "orca", "orca_rocks", "avo", "nh_orca", "rollout")
@@ -74,6 +75,8 @@ ROLLOUT_ANGLES = (0.0, 0.35, -0.35, 0.8, -0.8, 1.4, -1.4, 2.2, -2.2)  # radians 
 ROLLOUT_FAN = 2.2  # radians: the widest direction tried, either side of the wish
 ROLLOUT_SPEEDS = (1.0, 0.5)  # fractions of the wished speed
 MARGIN = 0.4  # rollout: clearance below which a path starts to cost
+STALL_S = 1.0  # rollout: a ship held still this long while wanting to move may take a move it can still stop from
+LATE_HIT_SLACK = 0.4  # seconds added to the stopping time before a hit counts as late
 ROLLOUT_CHUNK = 256  # (ship, rock) pairs per numpy call
 
 
@@ -236,9 +239,13 @@ def _planes(poly: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _rock_shape(shapes: dict, rec):
-    """A record's convex outline relative to its position, with the inflate
-    direction of each corner, computed once per observed shape: a drifting rock
+    """A record's convex pieces relative to its position, each with the inflate
+    direction of every corner, computed once per observed shape: a drifting rock
     only translates, so each frame needs one add instead of hull + inflate.
+
+    A convex rock is one piece (its hull). A concave rock (a U, a cave) is split
+    into convex pieces (core/convex.py) so ships can fly into its bays; each
+    piece is avoided like a rock of its own, moving with the record.
 
     A re-sighted drifting rock comes back as a new record whose relative corners
     differ from the last ones only in the last bits. `hull` works on corners
@@ -250,16 +257,19 @@ def _rock_shape(shapes: dict, rec):
     pts = np.array([(v.x - rec.position.x, v.y - rec.position.y) for v in rec.vertices], dtype=float)
     key = np.round(pts, 9)
     if hit is not None and hit[3] is not None and hit[3].shape == key.shape and np.array_equal(hit[3], key):
-        shape = hit[2]
+        pieces = hit[2]
     elif len(pts) < 3:
-        shape = None
+        pieces = []
     else:
-        rel = hull(pts)
-        bis = inflate(rel, 1.0) - rel  # inflate(p, r) == p + bis * r
-        c = rel.mean(axis=0)
-        shape = (rel, bis, c, float(np.max(np.linalg.norm(rel - c, axis=1))), {})
-    shapes[rec.id] = (rec.vertices, rec.position, shape, key)
-    return shape
+        parts = [pts] if is_convex(pts) else convex_pieces(pts)
+        pieces = []
+        for part in parts:
+            rel = hull(part)
+            bis = inflate(rel, 1.0) - rel  # inflate(p, r) == p + bis * r
+            c = rel.mean(axis=0)
+            pieces.append((rel, bis, c, float(np.max(np.linalg.norm(rel - c, axis=1))), {}))
+    shapes[rec.id] = (rec.vertices, rec.position, pieces, key)
+    return pieces
 
 
 _EDGES: dict = {}
@@ -316,15 +326,13 @@ class _RockTable:
         self.recs = recs
         keep, rels, bis, rel_c, rel_reach, per_r = [], [], [], [], [], []
         for rec in recs:
-            shape = _rock_shape(shapes, rec)
-            if shape is None:
-                continue
-            keep.append(rec)
-            rels.append(shape[0])
-            bis.append(shape[1])
-            rel_c.append(shape[2])
-            rel_reach.append(shape[3])
-            per_r.append(shape[4])
+            for shape in _rock_shape(shapes, rec):  # one entry per convex piece
+                keep.append(rec)
+                rels.append(shape[0])
+                bis.append(shape[1])
+                rel_c.append(shape[2])
+                rel_reach.append(shape[3])
+                per_r.append(shape[4])
         self.m = len(keep)
         self.rels, self.per_r = rels, per_r
         if not keep:
@@ -702,6 +710,31 @@ def _min_into(clear: np.ndarray, rows: np.ndarray, vals: np.ndarray) -> None:
     clear[u] = np.minimum(clear[u], np.minimum.reduceat(vals, starts, axis=0))
 
 
+def _unfreeze(best, cost, cands, first, steps, wn, vel, chassis, stalled) -> None:
+    """A ship whose every moving rollout meets a rock within the horizon picks
+    "stop" and stands still for good: in a narrow bending tunnel (docs/09)
+    every straight path hits a wall a second or so ahead. Such a ship takes
+    instead the moving candidate it could still stop from before its hit (the
+    one DWA calls admissible) with the lowest cost, ignoring the late hit, and
+    decides again a tenth of a second later. Only ships that have stood
+    still for STALL_S while wanting to move (`stalled`) are helped, so every
+    other choice is unchanged (applied to all ships at once it pushed some
+    into rocks in open fields)."""
+    speed = np.linalg.norm(cands, axis=-1)  # (m, K)
+    chosen = speed[np.arange(len(best)), best]
+    frozen = np.nonzero((chosen < 0.1) & (wn > 1.0) & stalled)[0]
+    if not len(frozen):
+        return
+    brake = max(chassis.brake_accel(), 1e-6)
+    for r in frozen.tolist():
+        t_stop = max(float(np.linalg.norm(vel[r])), 0.0) / brake
+        late = (speed[r] > 0.1) & (first[r] < steps) & (first[r] * ROLLOUT_DT > speed[r] / brake + t_stop + LATE_HIT_SLACK)
+        if not late.any():
+            continue
+        soft = np.where(late, cost[r] - (4.0 + 6.0 * (1.0 - first[r] / steps)) + (1.0 - first[r] / steps), np.inf)
+        best[r] = int(np.argmin(soft))
+
+
 def rollout_step(
     pos: np.ndarray,
     vel: np.ndarray,
@@ -720,6 +753,7 @@ def rollout_step(
     horizon: float = ROLLOUT_S,
     gears: np.ndarray | None = None,
     rev_ts: np.ndarray | None = None,
+    stalled: np.ndarray | None = None,
 ) -> tuple[np.ndarray, AvoidDebug | None]:
     """Pick, for every active ship, the wanted velocity whose predicted path
     (through the chassis model) is clear and makes the most progress."""
@@ -813,6 +847,8 @@ def rollout_step(
     if previous is not None:
         cost += 0.1 * np.linalg.norm(cands - previous[idx][:, None, :], axis=-1) / max(vmax, 1e-6)
     best = np.argmin(cost, axis=1)
+    if stalled is not None and stalled[idx].any():
+        _unfreeze(best, cost, cands, first, steps, wn, vel[idx], chassis, stalled[idx])
     out[idx] = cands[np.arange(m), best]
     if debug_agent is not None and debug_agent in set(idx.tolist()):
         row = int(np.nonzero(idx == debug_agent)[0][0])

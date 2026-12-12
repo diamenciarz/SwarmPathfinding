@@ -22,11 +22,13 @@ from swarmpathfinding.generators.grid_maps import (
 from swarmpathfinding.generators.polygon_maps import (
     dense_clutter,
     asteroid_field,
+    caves_field,
     moving_polygons,
     pick_deletable_obstacle,
     random_polygons,
     sparse_giants,
     u_trap,
+    utrap_goal,
 )
 from swarmpathfinding.generators.spawn import spawn_agents, spawn_groups
 from swarmpathfinding.physics.bodies import Agent
@@ -34,7 +36,9 @@ from swarmpathfinding.worlds.continuous import ContinuousWorld
 from swarmpathfinding.worlds.grid import GridWorld
 
 GRID_MAPS = ("empty", "bernoulli", "clustered", "rooms", "maze", "street", "open", "game", "corridor")
-POLY_MAPS = ("polygons", "sparse", "clutter", "utrap", "movers", "asteroids")
+POLY_MAPS = ("polygons", "sparse", "clutter", "utrap", "movers", "asteroids", "caves")
+# Maps on the big asteroid-field canvas, with drifting rocks (speed and share knobs).
+ASTEROID_MAPS = ("asteroids", "caves")
 ASTEROID_SIZE = (96, 64)  # the asteroid field is bigger: room for 100 ships in groups
 START_LAYOUTS = ("clump", "scattered", "flanks", "opposite")
 
@@ -151,19 +155,31 @@ def make_scenario(
             world_kind="grid",
         )
 
+    inside: list[Vec2] = []  # goals deep inside concave rocks (caves map)
     if map_kind == "asteroids":
         width, height = ASTEROID_SIZE
         world = asteroid_field(
             float(width), float(height), occupancy=density, moving_frac=moving_frac, max_speed=asteroid_speed, rng=rng
         )
+    elif map_kind == "caves":
+        width, height = ASTEROID_SIZE
+        world, inside = caves_field(
+            float(width), float(height), occupancy=density, moving_frac=moving_frac, max_speed=asteroid_speed, rng=rng
+        )
     else:
         world = _make_poly(map_kind, float(width), float(height), density, rng)
-    goal = world.sample_free(rng, radius=0.4, margin=2.0)
+    if map_kind == "utrap":
+        inside = [utrap_goal(float(width), float(height))]
+    goal = inside[seed % len(inside)] if inside else world.sample_free(rng, radius=0.4, margin=2.0)
     extra = None
     if start_layout == "opposite":
         extra = world.sample_free(rng, radius=0.4, margin=2.0)
     if groups > 1:
         agents = spawn_groups(n_agents, groups, world, rng, vision_kind=vision_kind, vision_radius=vision_radius)
+        if inside:  # every pair of groups heads into its own concave rock
+            for a in agents:
+                a.goal = inside[(a.group // 2) % len(inside)]
+                a.look_at(a.goal)
         goal = agents[0].goal or goal
     else:
         agents = spawn_agents(

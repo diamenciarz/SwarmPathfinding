@@ -80,7 +80,7 @@ def scenario_traits(config: Any) -> dict[str, str]:
     """Trait values of a SimConfig-like object (attributes or a mapping)."""
     get = config.get if isinstance(config, Mapping) else lambda k, d=None: getattr(config, k, d)
     n = int(get("n_agents", 1))
-    asteroids_drift = get("map_kind") == "asteroids" and float(get("asteroid_speed", 1.0) or 0.0) > 0.0
+    asteroids_drift = get("map_kind") in ("asteroids", "caves") and float(get("asteroid_speed", 1.0) or 0.0) > 0.0
     if get("map_kind") == "movers" or asteroids_drift:
         changes = "movers"
     elif get("changes", "none") == "slow_edit":

@@ -232,7 +232,7 @@ class BenchmarkTab:
         self.form.get("grid_maps").visible = "grid" in v["worlds"]
         self.form.get("poly_maps").visible = "continuous" in v["worlds"]
         self.form.get("chassis").visible = "continuous" in v["worlds"]
-        self.form.get("asteroid_speed").visible = "continuous" in v["worlds"] and "asteroids" in v["poly_maps"]
+        self.form.get("asteroid_speed").visible = "continuous" in v["worlds"] and ("asteroids" in v["poly_maps"] or "caves" in v["poly_maps"])
         self.form.get("edit_at").visible = "slow_edit" in v["changes"]
         self.form.get("w").visible = "weighted_a_star" in v["planners"]
 

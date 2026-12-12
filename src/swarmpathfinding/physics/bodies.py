@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pymunk
 
+from swarmpathfinding.core.convex import convex_pieces
 from swarmpathfinding.core.geom import Vec2
 from swarmpathfinding.vision.shapes import CircleVision
 from swarmpathfinding.worlds.continuous import ContinuousWorld, PolygonObstacle
@@ -118,28 +119,33 @@ def add_obstacle_body(
     verts = [(v.x, v.y) for v in obs.vertices()]
     if len(verts) < 3:
         return None
+    # pymunk polygons are convex (it hulls the corners), so a concave rock is
+    # one body carrying a convex shape per piece (core/convex.py).
+    pieces = convex_pieces(verts)
     if obs.velocity.length_sq() > 0.0:
         cx, cy = obs.position.x, obs.position.y
-        local = [(x - cx, y - cy) for x, y in verts]
         body = pymunk.Body(body_type=pymunk.Body.KINEMATIC)
         body.position = (cx, cy)
         body.velocity = (obs.velocity.x, obs.velocity.y)
-        poly = pymunk.Poly(body, local)
-        poly.friction = 0.8
-        space.add(body, poly)
-        return poly, body
-    poly = pymunk.Poly(space.static_body, verts)
-    poly.friction = 0.8
-    space.add(poly)
-    return poly, None
+        shapes = [pymunk.Poly(body, [(x - cx, y - cy) for x, y in piece.tolist()]) for piece in pieces]
+        for shape in shapes:
+            shape.friction = 0.8
+        space.add(body, *shapes)
+        return (shapes[0] if len(shapes) == 1 else tuple(shapes)), body
+    shapes = [pymunk.Poly(space.static_body, [tuple(v) for v in piece.tolist()]) for piece in pieces]
+    for shape in shapes:
+        shape.friction = 0.8
+    space.add(*shapes)
+    return (shapes[0] if len(shapes) == 1 else tuple(shapes)), None
 
 
 def remove_obstacle_body(space: pymunk.Space, entry: tuple[pymunk.Shape, pymunk.Body | None]) -> None:
     shape, body = entry
+    shapes = shape if isinstance(shape, tuple) else (shape,)
     if body is not None:
-        space.remove(shape, body)
+        space.remove(*shapes, body)
     else:
-        space.remove(shape)
+        space.remove(*shapes)
 
 
 def sync_mover_bodies(world: ContinuousWorld, movers: dict[str, pymunk.Body]) -> None:

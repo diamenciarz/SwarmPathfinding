@@ -103,7 +103,7 @@ Stan's rule: spotting an asteroid reveals its outside, not its tunnels. Tunnels 
 
 The lab debug view gets one more layer: unknown parts of a hull hatched, the seen-free area tinted, and frontiers drawn dotted.
 
-## Build order (proposed)
+## Build order
 
 1. **Concave rocks in the sim:** compound bodies of convex pieces in physics, avoidance and vision. New `caves` map: an asteroid field plus U, S, cave and tunnelled-giant rocks, seed-synced, with goals inside. Fix `utrap` to put the goal in the pocket. Test: ships reach the goal with weighted A*.
 2. **Gap graph pockets:** hull sites, pocket meshes, mouths as gaps, goal fields and portal steering through pockets, lab overlays.
@@ -117,3 +117,17 @@ The lab debug view gets one more layer: unknown parts of a hull hatched, the see
 - Hertel & Mehlhorn, *Fast triangulation of simple polygons*, 1983: the convex-piece decomposition (at most 4x the optimal piece count).
 - Kallmann, *Navigation Queries from Triangular Meshes* (Local Clearance Triangulations), 2010: clearance-aware mesh paths.
 - Botea, Müller & Schaeffer, *Near Optimal Hierarchical Path-Finding* (HPA*), 2004: why a heuristic alone does not fix grid traps.
+
+## Status
+
+**Step 1 done (2026-12-12).** Concave rocks are split into convex pieces (`core/convex.py`, Hertel-Mehlhorn, cached per shape). The pieces are used by physics (one pymunk body with a shape per piece), by rock avoidance and rollouts, and by vision shadows plus the sampled sighting check.
+
+- New `caves` map (and lab preset `--preset caves`): the asteroid field plus a U, an S, a cave with a winding dead-end tunnel, and a giant cut by a zig-zag through-tunnel, with group goals deep inside them. Drifting pebbles whose track would enter a concave rock's hull within 180 s are made still, so the goals stay reachable.
+- `utrap` now puts its goal inside the pocket.
+- Two sim fixes the caves exposed:
+  - In a tunnel, a ship touching a parked ship counts as arrived with up to 4 units of route left, because the queue bends round corners.
+  - A ship held still for 1 s while wanting to move may take the cheapest rollout it can still stop from before its hit, so it no longer freezes in a tunnel bend. Ships with a clear way are unaffected.
+- Weighted A* + rollout on caves, 4 seeds x 2 densities x 2 chassis, 16 ships each: **256/256 ships arrived**. The same runs on the plain asteroid field are unchanged (omni 64/64, 5 rock hits; cars 64/64).
+- The gap graph still routes through concave rocks; that is step 2.
+
+![caves map](img/caves-map-astar.png)
