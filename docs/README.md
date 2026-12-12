@@ -9,6 +9,7 @@
 7. [06-debug-ui-contract.md](06-debug-ui-contract.md) — Pygame overlays every planner must provide
 8. [07-ship-swarm-architecture.md](07-ship-swarm-architecture.md) — the game's target problem: gap graph + portal steering + per-chassis avoidance
 9. [08-ship-swarm-results.md](08-ship-swarm-results.md) — first headline experiment: every planner × avoidance for omni ships and cars
+10. [09-concave-rocks.md](09-concave-rocks.md) — concave rocks, caves and tunnels: hull + pocket meshes in the gap graph (plan)
 10. [references.md](references.md)
 
 D* Lite’s worked example is not duplicated here; it lives in [../algorithms/d_star_lite/README.md](../algorithms/d_star_lite/README.md).
