@@ -422,3 +422,23 @@ What it shows:
 - **Groups**: 4 groups cost both planners more (more goals, fewer shared routes); the gap graph's relative cost grows more under drift (its traffic bookings and highway carry-over are per goal).
 
 So: weighted A* is the cheap default; the gap graph wins where geometry matters (concave rocks, tunnels, exact gap widths for traffic) and where a search can fail (it fails cheaply). A* needs a guard against failed searches flooding the grid (a cap on expansions, or a reachability check on the gap graph first).
+
+## Why A* was slow on sparse drifting asteroids, and which planner to use (2026-12-20)
+
+Stan's question: is there a rule to pick the faster planner per scenario, and why was A* slowest on the sparse asteroid field, which should be the easy case?
+
+**Cause.** On the drifting asteroid field (seed 1), a drifting rock's grown outline covered the goal cell from 6.7 s to 12.3 s. For those 5.6 s the goal was shut in, so every search failed, and a failing A* search expands every open cell before it gives up: 23,370 cells and ~92 ms per search, for each of the 40 ships on every replan (217 failed searches). The emptier the map, the more open cells there are to flood, so sparse fields were the worst case.
+
+**Fix.** Before searching, weighted A* checks whether the goal (or the ship itself) sits in a small shut-in pocket: a flood of at most 128 cells, skipped in one numpy call when no rock is within 2 cells. If the goal is shut in, the ship heads for the nearest open cell outside the pocket, and a later replan reaches the goal once the rock has moved on. If the ship itself is boxed in, the search is skipped. The rest of the planner is unchanged.
+
+Weighted A*, before → after (same matrix as above, slowing near rocks on):
+
+| | ms / frame | worst 5% |
+|---|---|---|
+| asteroids, 1 group, drifting | 11.29 → 0.65 | 62.2 → 2.8 |
+| asteroids, 4 groups, drifting | 3.63 → 0.55 | 43.0 → 2.7 |
+| belt + lane, 4 groups, drifting | 1.89 → 0.54 | 2.9 → 2.7 |
+
+Arrivals and trip times are unchanged. Weighted A* now plans more cheaply than the gap graph in all 16 scenarios, by 1.3-6x per frame and 2-5x in the worst 5% of frames.
+
+**Rule.** Use weighted A* by default. The gap graph's remaining advantage is route quality round concave rocks and in caves: 10-30% shorter trips (caves 11.6 vs 14.2 s, belt with lane and concave rocks 18.5 vs 26.1 s, one group, still rocks). A pocket larger than 128 cells that is shut in (a big cave whose mouth closes) would still make A* flood the map.
