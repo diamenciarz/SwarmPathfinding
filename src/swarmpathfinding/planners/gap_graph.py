@@ -1230,6 +1230,29 @@ class GapGraphPlanner(BasePathfinder):
         self._book(traffic, me, chain, due, key_of, now)
         return self._result(chain, start, goal, graph, extra, expansions, t0, False)
 
+    def route_rocks(self, belief: Any, pts: Sequence[Vec2], now: float) -> frozenset:
+        """Ids of the known rocks whose cores the polyline pts (a ship, its slot
+        points, its goal) touches. A gap route is a corridor of gaps, not that
+        polyline: legs between slot points round a rock corner, and the last
+        one starts at the gap where the goal came into view, so most fresh
+        routes touch a few rocks. The simulation keeps the set from plan time
+        and replans only when a rock outside it appears on the route."""
+        if not isinstance(belief, BeliefMap) or belief.kind != "continuous":
+            return frozenset()
+        graph = gap_graph(belief, self.agent_radius, now)
+        if graph.tree is None or len(pts) < 2:
+            return frozenset()
+        xy = np.array([(p.x, p.y) for p in pts], dtype=float)
+        legs = shapely.linestrings(np.stack([xy[:-1], xy[1:]], axis=1))
+        # leg-by-leg against the grown rocks (a core lies inside its rock), then the cores
+        which, rocks = graph.tree.query(legs, predicate="intersects")
+        out = set()
+        for k, i in zip(which.tolist(), rocks.tolist()):
+            rid = graph.ids[i]
+            if rid not in out and graph.core(i).intersects(legs[k]):
+                out.add(rid)
+        return frozenset(out)
+
     def _search(self, graph: GapGraph, field: GoalField, s: np.ndarray, gl: np.ndarray, fg: int, start_faces, jam, searched):
         """A* over gaps from the ship. h = a highway's cost to go where the gap
         is on one, else the straight distance to the goal. It stops at the
