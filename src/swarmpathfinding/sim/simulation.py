@@ -118,6 +118,11 @@ class SimConfig:
     avoid_hz: float = 10.0
     rollout_dirs: int = 9
     rollout_s: float = 1.5
+    # Ships slow down where rocks are close (rock-aware avoidance only): within
+    # `tight_reach` of a rock the wished speed falls towards `tight_speed`, so
+    # their predicted paths fit the room there. 0 = off.
+    tight_speed: float = 1.0
+    tight_reach: float = 1.5
     # Cars may back up (three-point turns, and reverse candidates in rollouts).
     car_reverse: bool = True
     # How the fleet decides which rocks it sees under fog in polygon worlds
@@ -872,6 +877,9 @@ class Simulation:
         else:
             rocks = av.Rocks.from_belief_empty()
         self._rocks = rocks
+        if float(self.config.tight_speed) > 0.0:
+            pref = av.slow_near_rocks(pos, pref, active, rocks, agents[0].radius, float(self.config.tight_speed),
+                                      float(self.config.tight_reach))
         heads = np.array([float(a.body.angle) if (a.body is not None and not chassis.holonomic) else a.heading for a in agents])
         radius = agents[0].radius
         # Staggered: each ship re-runs its avoidance avoid_hz times a second and

@@ -671,6 +671,36 @@ def lp_step(
 # ---------------------------------------------------------------- sampled rollouts
 
 
+def slow_near_rocks(pos: np.ndarray, pref: np.ndarray, active: np.ndarray, rocks: Rocks, radius: float,
+                    v_tight: float, reach: float) -> np.ndarray:
+    """Cap each ship's wished speed by how close the nearest rock is: full
+    speed `reach` or more from every rock (grown by the ship radius), falling
+    linearly to `v_tight` against one. A fast ship in a tight field predicts
+    long straight paths that all hit something; a slow one's fit the room, so
+    it threads tight gaps and sharp corners instead of stalling."""
+    speed = np.hypot(pref[:, 0], pref[:, 1])
+    want = active & (speed > v_tight)
+    if not want.any() or len(rocks.polys) <= rocks.n_edges:
+        return pref
+    idx = np.nonzero(want)[0]
+    real = np.arange(rocks.n_edges, len(rocks.polys))
+    gaps = np.linalg.norm(pos[idx][:, None, :] - rocks.center[None, real, :], axis=-1) - rocks.reach[None, real]
+    row, col = np.nonzero(gaps < reach + radius)
+    if not len(row):
+        return pref
+    uniq, inv = np.unique(real[col], return_inverse=True)
+    nrm, off = rocks.planes(uniq, radius)  # (U, E, 2), (U, E)
+    p = pos[idx[row]]  # (P, 2)
+    sd = (nrm[inv] * p[:, None, :]).sum(-1) - off[inv]  # (P, E); padded edges give -inf
+    clear = np.full(len(idx), np.inf)
+    np.minimum.at(clear, row, sd.max(axis=1))
+    cap = v_tight + (speed[idx] - v_tight) * np.clip(clear / reach, 0.0, 1.0)
+    out = pref.copy()
+    scale = np.minimum(1.0, cap / np.maximum(speed[idx], 1e-9))
+    out[idx] *= scale[:, None]
+    return out
+
+
 def rollout_angles(dirs: int) -> tuple[float, ...]:
     """`dirs` directions spread over +-ROLLOUT_FAN around the wish, straight on first."""
     dirs = max(1, int(dirs))
