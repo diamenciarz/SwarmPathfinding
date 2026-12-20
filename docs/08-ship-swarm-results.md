@@ -402,3 +402,23 @@ On 375 random reveal and forget steps (belt, asteroids, belt_lane), the in-place
 **Weighted A\* on the same belt:** 0.46 ms per frame and 57/160 arrived (still), 0.86 ms and 160/160 (drifting). In the running sim, with fog and fleet routes, it is cheaper than the gap graph on this belt. The earlier single-route comparison (A* searching 7,040 cells to cross the belt from scratch) did not include fleet reuse.
 
 **Ships stall in a still, dense belt, and that is steering, not planning.** With the rocks at least 0.5 apart, no ship got across in 60 s with either planner, even with only 4 ships. Kinematic ships without avoidance all arrived on the same routes, so the routes are valid. With inertial ships and rollout avoidance, every 1.5 s rollout hits a rock somewhere in a dense band, so the ship picks among bad options and often scrapes along a rock for good. At 0.8 apart a quarter to a third get across. Keeping routes off the tightest gaps (a larger planning margin, a higher squeeze cost) did not help clearly. Drifting belts get everyone across because the rocks spread out. Steering in dense fields is the open problem.
+
+## Gap graph vs weighted A* across scenarios; ships slow down near rocks (2026-12-20)
+
+Stan's asks: let ships slow down for difficult corners, and compare A* with the gap graph on a variety of scenarios, including groups of ships, to understand the strengths of each.
+
+**Slowing near rocks** (`SimConfig.tight_speed` = 1.0, `tight_reach` = 1.5, on by default for the rock-aware avoidance modes). Before avoidance runs, each ship's wished speed is capped by how close the nearest rock is: full speed 1.5 or more from every rock (grown by the ship radius), falling linearly to 1.0 against one. A fast ship in a dense field predicts 1.5 s paths that all hit something and picks among bad options; a slow ship's paths fit the room. On the still dense belt with 4 groups, arrivals within 75 s went from 23 to 91 of 120 (gap graph) and from 16 to 98 (weighted A*). Belt with lane, still: 107 → 115 and 85 → 117 (1 group), 90 → 118 and 104 → 118 (4 groups). Rock hits mostly fell. The cost is on sparse maps, where trips near rocks are slower: about 10% longer trips on the asteroid field and caves.
+
+**The matrix.** 4 maps × 1 or 4 groups × still or drifting × seeds 1-3 × both planners, 40 omni ships, fog, cone vision 10, rollout avoidance with slowing, 75 s:
+
+![planner comparison](img/planner-comparison.png)
+
+What it shows:
+- **Weighted A\* is cheaper to run almost everywhere**: 2-5x less planning time per frame, and a lower worst 5%. Fleet routes, straight lines through unseen space, and stopping once the goal is in view keep its searches small.
+- **A\*'s weak spot is a search that fails.** On the drifting asteroid field (seed 1), drifting rocks briefly shut a goal or start in: 213 searches failed, each flooding the whole grid (5 million expansions in 22 s), so the mean was 34 ms per frame and the worst 5% 180 ms. A failed gap-graph search is cheap, because the graph is small.
+- **The gap graph's cost is its graph upkeep under drift**: with drifting rocks its worst 5% is 4-15 ms (rebuilds every 0.5 s), against 1-4 ms for A* when nothing fails.
+- **The gap graph gives shorter trips in caves and around concave rocks** (10-25% shorter: 11.6 vs 14.2 s and 22.0 vs 27.5 s with one group). It routes through bays and tunnels on exact geometry, while A*'s grid closes gaps narrower than a cell and its paths hug cell corners.
+- **Arrivals are the same within noise** on every map once ships slow near rocks. The remaining misses are on the dense belt with 4 groups crossing it at once, still rocks (75-82% arrive): crowds meeting head-on in a maze.
+- **Groups**: 4 groups cost both planners more (more goals, fewer shared routes); the gap graph's relative cost grows more under drift (its traffic bookings and highway carry-over are per goal).
+
+So: weighted A* is the cheap default; the gap graph wins where geometry matters (concave rocks, tunnels, exact gap widths for traffic) and where a search can fail (it fails cheaply). A* needs a guard against failed searches flooding the grid (a cap on expansions, or a reachability check on the gap graph first).
