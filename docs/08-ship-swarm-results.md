@@ -362,3 +362,43 @@ Stan's lab setup (8 kinematic ships, circle vision 6, density 0.15, no avoidance
 - Weighted A* expansions went from 4881 to 571 and from 2050 to 419.
 
 Trip times are the same within noise. On 8 drifting seeds, one gap-graph ship on seed 3 sat for 30 s under a rock corner next to the map border before it got through. It was a steering and avoidance stall on a valid route, and the old planner had stragglers on other seeds (seeds 2 and 6). The gap graph's remaining planning cost is mostly the graph rebuild itself.
+
+## Dense fields: local graph updates and a cheaper rebuild (2026-12-20)
+
+Stan's asks: improve the gap graph for dense areas, change the graph only locally when the fog reveals a rock (one new rock does not affect most of the others), and test a corridor through a dense field with concave rocks in it, to check that segmentation works there.
+
+**Test maps.** `belt`: a sparse asteroid field cut in two by a vertical band of small rocks (40% of the band covered, rocks 0.6-1.9 across, at least `BELT_GAP` = 0.8 apart; a ship is 0.7 across). Every group starts outside the band, and its goal is on the other side. `belt_lane`: a wider band with an S-shaped open lane through it and an S rock and a U rock inside the band; half the groups head into the concave rocks' bays.
+
+**Segmentation in the dense band works.** The pocket mesh fills both bays, the lane shows up as a strip of wide gaps, and routes enter the bays through their mouths:
+
+![belt_lane segmentation](img/belt-lane-segmentation.png)
+
+**Profile first** (belt, 40 ships, fog, seeds 1-4, still / drifting rocks): the search was 65% / 45% of the gap graph's planning time, graph rebuilds 13% / 41%, and carrying highways over to a rebuilt graph 3% / 6%. Expansions were already low (about 10 gaps per plan), because of the highways. So the ideas that cut expansions (merging rocks a ship can't pass between, doors through dense clusters, a weighted heuristic) had little to win, and were not built.
+
+**Local updates (still fields).** When the fleet finds or forgets rocks and no known rock drifts, the graph is changed in place instead of rebuilt:
+- A found rock's site is inserted Bowyer-Watson style: only the triangles whose circumcircle holds it are redone.
+- A forgotten rock's triangles are replaced by the Delaunay triangles of their outer corners that lie in the hole.
+- Every other triangle and gap keeps its index and its measurement, and gaps a changed rock overlaps are measured again lazily.
+- Highways stay where they are still provably the best way. A new rock only makes other ways longer, so a highway stretch survives unless the rock lies on it. A forgotten rock can open a shortcut, so a stretch survives only if its cost to go is no more than the shortest way past the freed space could be. Before, a forgotten rock dropped every highway.
+- Concave rocks, rocks next to a pocket mouth, more than 12 changes at once, and any drift still rebuild the whole graph.
+
+On 375 random reveal and forget steps (belt, asteroids, belt_lane), the in-place graph had exactly the same triangles as a fresh build and every route was exactly as long (`tests/test_gap_graph_local.py`).
+
+**Cheaper full rebuild (drift).** The triangles and gaps are set up with numpy instead of a Python loop per triangle, drifting rocks are moved in one call, and gap inheritance does less work. A rebuild went from 11 to 6.4 ms on the drifting belt. Ship positions after 20 s are bit-identical to before on five runs (belt still and drifting, asteroids, caves, belt_lane). Sight checks (`line_clear`) use bounding boxes and prepared rock cores: 15% cheaper, same answers.
+
+40 omni ships, rollout avoidance, cone vision 10, fog, 2 groups, seeds 1-4, before → after:
+
+| | plan ms / frame | p95 | arrived |
+|---|---|---|---|
+| belt, still (90 s) | 1.77 → 1.16 | 6.9 → 4.6 | 35 → 40 of 160 |
+| belt, drifting (90 s) | 2.67 → 2.23 | 16.2 → 12.4 | 160 → 160 |
+| belt_lane, still (90 s) | 1.13 → 0.88 | 6.3 → 4.9 | 119 → 116 |
+| belt_lane, drifting (90 s) | 2.21 → 1.92 | 15.3 → 12.5 | 158 → 158 |
+| asteroids 0.12, still (60 s) | 0.51 → 0.52 | 2.8 → 2.5 | 159 → 160 |
+| asteroids 0.12, drifting (60 s) | 1.26 → 1.05 | 7.3 → 5.6 | 160 → 160 |
+
+(The still asteroid runs ended at different times, 34 s and 20 s, so their per-frame numbers aren't comparable; total planning time there fell 41%.)
+
+**Weighted A\* on the same belt:** 0.46 ms per frame and 57/160 arrived (still), 0.86 ms and 160/160 (drifting). In the running sim, with fog and fleet routes, it is cheaper than the gap graph on this belt. The earlier single-route comparison (A* searching 7,040 cells to cross the belt from scratch) did not include fleet reuse.
+
+**Ships stall in a still, dense belt, and that is steering, not planning.** With the rocks at least 0.5 apart, no ship got across in 60 s with either planner, even with only 4 ships. Kinematic ships without avoidance all arrived on the same routes, so the routes are valid. With inertial ships and rollout avoidance, every 1.5 s rollout hits a rock somewhere in a dense band, so the ship picks among bad options and often scrapes along a rock for good. At 0.8 apart a quarter to a third get across. Keeping routes off the tightest gaps (a larger planning margin, a higher squeeze cost) did not help clearly. Drifting belts get everyone across because the rocks spread out. Steering in dense fields is the open problem.

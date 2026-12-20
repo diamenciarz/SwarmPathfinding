@@ -51,12 +51,32 @@ def test_gap_graph_highway_is_joined_and_survives_a_far_discovery():
     first = planner.plan(belief, [START], GOAL, Budget(now=0.0, agent_id=0))
     second = planner.plan(belief, [Vec2(12.3, 22.4)], GOAL, Budget(now=0.0, agent_id=1))
     assert second.extra.get("joined") is not None
-    # a rock is found far from the highway: the graph is rebuilt, the highway is kept
+    # a rock is found far from the highway: the graph is changed only there
+    # (in place), and the highway is kept
     _add(belief, "far", box(60, 2, 62, 4), t=1.0)
     third = planner.plan(belief, [Vec2(12.1, 21.7)], GOAL, Budget(now=1.0, agent_id=2))
-    assert third.extra["graph"] is not first.extra["graph"]
-    assert third.extra["field"].carried > 0
+    assert third.extra["graph"] is first.extra["graph"] and third.extra["graph"].local_updates == 1
+    assert third.extra["field"] is first.extra["field"] and third.extra["field"].togo
     assert third.extra.get("joined") is not None
+    assert third.expansions <= 1
+
+
+def test_gap_graph_highway_survives_a_far_discovery_after_a_full_rebuild():
+    import swarmpathfinding.planners.gap_graph as gg
+
+    gg.LOCAL_UPDATES = False
+    try:
+        belief = _belief(CLUMP)
+        planner = GapGraphPlanner()
+        first = planner.plan(belief, [START], GOAL, Budget(now=0.0, agent_id=0))
+        planner.plan(belief, [Vec2(12.3, 22.4)], GOAL, Budget(now=0.0, agent_id=1))
+        _add(belief, "far", box(60, 2, 62, 4), t=1.0)
+        third = planner.plan(belief, [Vec2(12.1, 21.7)], GOAL, Budget(now=1.0, agent_id=2))
+        assert third.extra["graph"] is not first.extra["graph"]
+        assert third.extra["field"].carried > 0
+        assert third.extra.get("joined") is not None
+    finally:
+        gg.LOCAL_UPDATES = True
 
 
 def test_weighted_a_star_goes_straight_with_nothing_in_the_way():
