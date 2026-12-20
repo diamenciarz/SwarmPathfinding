@@ -414,14 +414,14 @@ Stan's asks: let ships slow down for difficult corners, and compare A* with the 
 ![planner comparison](img/planner-comparison.png)
 
 What it shows:
-- **Weighted A\* is cheaper to run almost everywhere**: 2-5x less planning time per frame, and a lower worst 5%. Fleet routes, straight lines through unseen space, and stopping once the goal is in view keep its searches small.
-- **A\*'s weak spot is a search that fails.** On the drifting asteroid field (seed 1), drifting rocks briefly shut a goal or start in: 213 searches failed, each flooding the whole grid (5 million expansions in 22 s), so the mean was 34 ms per frame and the worst 5% 180 ms. A failed gap-graph search is cheap, because the graph is small.
-- **The gap graph's cost is its graph upkeep under drift**: with drifting rocks its worst 5% is 4-15 ms (rebuilds every 0.5 s), against 1-4 ms for A* when nothing fails.
+- **Weighted A\* is cheaper to run in every scenario**: 1.3-6x less planning time per frame, and a lower worst 5%. Fleet routes, straight lines through unseen space, and stopping once the goal is in view keep its searches small. (The chart shows A* after the shut-in goal fix in the next section; the gap graph rows were not affected by it.)
+- **A\*'s weak spot was a search that fails** (fixed in the next section). Before the fix, on the drifting asteroid field (seed 1), a drifting rock shut the goal in: 213 searches failed, each flooding the whole grid (5 million expansions in 22 s), so the mean was 34 ms per frame and the worst 5% 180 ms. A failed gap-graph search is cheap, because the graph is small.
+- **The gap graph's cost is its graph upkeep under drift**: with drifting rocks its worst 5% is 4-16 ms (rebuilds every 0.5 s), against 1-3 ms for A*.
 - **The gap graph gives shorter trips in caves and around concave rocks** (10-25% shorter: 11.6 vs 14.2 s and 22.0 vs 27.5 s with one group). It routes through bays and tunnels on exact geometry, while A*'s grid closes gaps narrower than a cell and its paths hug cell corners.
 - **Arrivals are the same within noise** on every map once ships slow near rocks. The remaining misses are on the dense belt with 4 groups crossing it at once, still rocks (75-82% arrive): crowds meeting head-on in a maze.
 - **Groups**: 4 groups cost both planners more (more goals, fewer shared routes); the gap graph's relative cost grows more under drift (its traffic bookings and highway carry-over are per goal).
 
-So: weighted A* is the cheap default; the gap graph wins where geometry matters (concave rocks, tunnels, exact gap widths for traffic) and where a search can fail (it fails cheaply). A* needs a guard against failed searches flooding the grid (a cap on expansions, or a reachability check on the gap graph first).
+So: weighted A* is the cheap default; the gap graph wins where geometry matters (concave rocks, tunnels, exact gap widths for traffic).
 
 ## Why A* was slow on sparse drifting asteroids, and which planner to use (2026-12-20)
 
