@@ -439,6 +439,6 @@ Weighted A*, before → after (same matrix as above, slowing near rocks on):
 | asteroids, 4 groups, drifting | 3.63 → 0.55 | 43.0 → 2.7 |
 | belt + lane, 4 groups, drifting | 1.89 → 0.54 | 2.9 → 2.7 |
 
-Arrivals and trip times are unchanged. Weighted A* now plans more cheaply than the gap graph in all 16 scenarios, by 1.3-6x per frame and 2-5x in the worst 5% of frames.
+Arrivals and trip times are unchanged. Weighted A* now plans more cheaply than the gap graph in all 16 scenarios, by 1.3-6x per frame and 1.5-11x in the worst 5% of frames.
 
 **Rule.** Use weighted A* by default. The gap graph's remaining advantage is route quality round concave rocks and in caves: 10-30% shorter trips (caves 11.6 vs 14.2 s, belt with lane and concave rocks 18.5 vs 26.1 s, one group, still rocks). A pocket larger than 128 cells that is shut in (a big cave whose mouth closes) would still make A* flood the map.
