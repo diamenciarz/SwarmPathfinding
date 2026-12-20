@@ -128,6 +128,25 @@ class GridBestFirst(BasePathfinder):
                 extra["closed"] = np.zeros_like(grid.blocked)
                 extra["direct"] = True
                 return PathResult(path=(start, goal), cost=start.dist(goal), success=True, runtime_ms=_ms(t0), extra=extra)
+            # A goal (or start) shut in by rocks makes the search flood every open
+            # cell of the map before it gives up: ~25k cells and ~90 ms on a
+            # sparse 96x64 field, for every ship heading there, every replan. A
+            # drifting rock passing over the goal does exactly that. Probe both
+            # ends first (a few hundred cells at most).
+            pocket = _pocket(blocked, g_cell, POCKET_PROBE)
+            if pocket is not None and (s_cell.x, s_cell.y) not in pocket:
+                near = _nearest_outside(blocked, g_cell, pocket)
+                if near is None:
+                    return PathResult(path=(start,), success=False, runtime_ms=_ms(t0), extra=extra)
+                # Head for the nearest open cell outside the pocket instead; a
+                # later replan reaches the goal once it is open again.
+                extra["retarget"] = (goal, grid.center(near))
+                g_cell, goal = near, grid.center(near)
+                gkey = (round(goal.x, 2), round(goal.y, 2))
+                extra["fleet"] = (routes, gkey)
+            elif _pocket(blocked, s_cell, POCKET_PROBE) is not None and pocket is None:
+                extra["shut_in"] = True  # the ship itself is boxed in: no way out to search for
+                return PathResult(path=(start,), success=False, runtime_ms=_ms(t0), extra=extra)
             index = routes.index(gkey)
             width = grid.width
 
@@ -194,6 +213,45 @@ class GridBestFirst(BasePathfinder):
         )
 
 
+
+
+POCKET_PROBE = 128  # cells: an open region smaller than this round the goal or start counts as shut in
+
+
+def _pocket(blocked: np.ndarray, cell: Cell, limit: int) -> set | None:
+    """The open cells 4-connected to `cell`, if fewer than `limit` (a pocket
+    shut in by rocks); None when the region is bigger (open to the map)."""
+    h, w = blocked.shape
+    if not blocked[max(0, cell.y - 2) : cell.y + 3, max(0, cell.x - 2) : cell.x + 3].any():
+        return None  # nothing close by: open (the common case, checked in one numpy call)
+    seen = {(cell.x, cell.y)}
+    stack = [(cell.x, cell.y)]
+    while stack:
+        x, y = stack.pop()
+        for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if 0 <= nx < w and 0 <= ny < h and not blocked[ny, nx] and (nx, ny) not in seen:
+                seen.add((nx, ny))
+                if len(seen) >= limit:
+                    return None
+                stack.append((nx, ny))
+    return seen
+
+
+def _nearest_outside(blocked: np.ndarray, cell: Cell, pocket: set) -> Cell | None:
+    """The open cell nearest to `cell` (rings of growing radius) that lies
+    outside `pocket` and in a region open to the map."""
+    h, w = blocked.shape
+    ys, xs = np.nonzero(~blocked)
+    if not len(xs):
+        return None
+    d2 = (xs - cell.x) ** 2 + (ys - cell.y) ** 2
+    for k in np.argsort(d2, kind="stable")[: 4 * POCKET_PROBE].tolist():
+        c = (int(xs[k]), int(ys[k]))
+        if c in pocket:
+            continue
+        if _pocket(blocked, Cell(*c), POCKET_PROBE) is None:
+            return Cell(*c)
+    return None
 
 
 @register("dijkstra")

@@ -130,3 +130,15 @@ def test_joining_a_highway_never_stores_a_shortcut_to_the_goal():
     for g, nxt in field.nxt.items():
         if nxt == -1:
             assert fg in graph.gaps[g].faces or graph.line_clear(field.at[g], gl)
+
+
+def test_weighted_a_star_does_not_flood_the_map_when_the_goal_is_shut_in():
+    # a small ring of rocks round the goal (as when a drifting rock's margin
+    # covers it): no way in, so the search would flood every open cell
+    ring = [box(59, 20, 63, 20.5), box(59, 23.5, 63, 24), box(59, 20, 59.5, 24), box(62.5, 20, 63, 24)]
+    belief = _belief(ring)
+    res = WeightedAStarPlanner().plan(belief, [Vec2(10, 30)], Vec2(61, 22), Budget(now=0.0))
+    assert res.expansions < 2000  # the whole 160x80 grid is 12800 cells
+    assert res.success and "retarget" in res.extra
+    end = res.path[-1]
+    assert end.dist(Vec2(61, 22)) < 6.0  # next to the ring, not inside it
