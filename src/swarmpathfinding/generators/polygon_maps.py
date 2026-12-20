@@ -6,7 +6,7 @@ import numpy as np
 import shapely
 from shapely.affinity import rotate, translate
 from shapely.errors import GEOSException
-from shapely.geometry import MultiPoint, Point, Polygon, box
+from shapely.geometry import LineString, MultiPoint, Point, Polygon, box
 
 from swarmpathfinding.core.geom import Vec2
 from swarmpathfinding.worlds.continuous import ContinuousWorld, PolygonObstacle, as_valid_polygon
@@ -335,3 +335,101 @@ def _track_hits(obs: PolygonObstacle, area, width: float, height: float, dt: flo
         if area.intersects(translate(poly, ox, oy)):
             return True
     return False
+
+
+BELT = (0.4, 0.6)  # the belt band, as fractions of the map width
+BELT_GAP = 0.8  # least room between two belt rocks (a ship is 0.7 across)
+
+
+def belt_field(
+    width: float = 96.0,
+    height: float = 64.0,
+    occupancy: float = 0.08,
+    moving_frac: float = 0.5,
+    max_speed: float = 1.0,
+    rng: np.random.Generator | None = None,
+    belt_occupancy: float = 0.4,
+) -> ContinuousWorld:
+    """A sparse asteroid field cut in two by a dense belt of pebbles: the
+    case where gaps are many and narrow (docs/08, dense fields). The belt is
+    a vertical band (BELT) packed to `belt_occupancy` with rocks 0.6-1.9 across
+    and at least 0.5 apart, so many gaps are narrower than a ship. Drifting
+    belt rocks flow along the band (up or down), as a belt would."""
+    rng = rng or np.random.default_rng()
+    x0, x1 = BELT[0] * width, BELT[1] * width
+    field = asteroid_field(width, height, occupancy=occupancy, moving_frac=moving_frac, max_speed=max_speed, rng=rng)
+    band = box(x0 - 1.0, 0.0, x1 + 1.0, height)
+    rocks = [o for o in field.obstacles if not o.polygon.intersects(band)]
+    belt = asteroid_field(x1 - x0, height, occupancy=belt_occupancy, moving_frac=0.0, max_speed=0.0, rng=rng,
+                          min_gap=BELT_GAP, radius_range=(0.6, 1.9))
+    for o in belt.obstacles:
+        vel = Vec2(0.0, 0.0)
+        if max_speed > 0.0 and rng.uniform() < moving_frac:
+            angle = math.pi / 2 + float(rng.uniform(-0.25, 0.25)) + (math.pi if rng.uniform() < 0.5 else 0.0)
+            speed = max_speed * float(rng.uniform(0.3, 1.0))
+            vel = Vec2(math.cos(angle) * speed, math.sin(angle) * speed)
+        rocks.append(PolygonObstacle(id=f"b{o.id}", polygon=translate(o.polygon, xoff=x0, yoff=0.0), velocity=vel))
+    world = ContinuousWorld(width=width, height=height, obstacles=rocks)
+    world.generation = 0
+    return world
+
+
+def belt_lane_field(
+    width: float = 96.0,
+    height: float = 64.0,
+    occupancy: float = 0.08,
+    moving_frac: float = 0.5,
+    max_speed: float = 1.0,
+    rng: np.random.Generator | None = None,
+) -> tuple[ContinuousWorld, list[Vec2]]:
+    """The belt map, wider, with a winding open lane carved through it and two
+    concave rocks (a U and an S) sitting inside the dense part. Tests that
+    dense regions, pockets and a long non-convex free corridor are segmented
+    sensibly. Returns the world and the concave rocks' inside points.
+
+    Belt rocks next to the lane or the concave rocks stay still, so the lane
+    stays open and the bays reachable for the length of a run."""
+    rng = rng or np.random.default_rng()
+    x0, x1 = 0.3 * width, 0.7 * width
+    field = asteroid_field(width, height, occupancy=occupancy, moving_frac=moving_frac, max_speed=max_speed, rng=rng)
+    band = box(x0 - 1.0, 0.0, x1 + 1.0, height)
+    rocks = [o for o in field.obstacles if not o.polygon.intersects(band)]
+    # the lane: an S across the band, 3.0 wide
+    ts = np.linspace(0.0, 1.0, 60)
+    phase = float(rng.uniform(0, 2 * math.pi))
+    lane = LineString([(x0 - 2 + (x1 - x0 + 4) * t, height * (0.5 + 0.28 * math.sin(2 * math.pi * t * 1.25 + phase))) for t in ts])
+    lane_area = lane.buffer(1.5)
+    # the concave rocks, inside the band and clear of the lane
+    placed: list[PolygonObstacle] = []
+    inside: list[Vec2] = []
+    for k, (geom, (ix, iy)) in enumerate((_s_rock(), _u_rock())):
+        for _ in range(2000):
+            angle = float(rng.uniform(0.0, 360.0))
+            x, y = float(rng.uniform(x0 + 4, x1 - 4)), float(rng.uniform(6, height - 6))
+            moved = translate(rotate(geom, angle, origin=(0, 0)), x, y)
+            hull = moved.convex_hull
+            if not box(x0, 1, x1, height - 1).contains(hull) or hull.buffer(1.0).intersects(lane_area):
+                continue
+            if any(hull.buffer(2.0).intersects(p.polygon.convex_hull) for p in placed):
+                continue
+            pt = translate(rotate(Point(ix, iy), angle, origin=(0, 0)), x, y)
+            placed.append(PolygonObstacle(id=f"c{k}", polygon=as_valid_polygon(moved) or moved))
+            inside.append(Vec2(pt.x, pt.y))
+            break
+    keep_out = shapely.union_all([lane_area.buffer(0.5)] + [p.polygon.convex_hull.buffer(1.5) for p in placed])
+    near = shapely.union_all([lane_area.buffer(4.0)] + [p.polygon.convex_hull.buffer(4.0) for p in placed])
+    belt = asteroid_field(x1 - x0, height, occupancy=0.4, moving_frac=0.0, max_speed=0.0, rng=rng,
+                          min_gap=BELT_GAP, radius_range=(0.6, 1.9))
+    for o in belt.obstacles:
+        poly = translate(o.polygon, xoff=x0, yoff=0.0)
+        if poly.intersects(keep_out):
+            continue
+        vel = Vec2(0.0, 0.0)
+        if max_speed > 0.0 and rng.uniform() < moving_frac and not poly.intersects(near):
+            angle = math.pi / 2 + float(rng.uniform(-0.25, 0.25)) + (math.pi if rng.uniform() < 0.5 else 0.0)
+            speed = max_speed * float(rng.uniform(0.3, 1.0)) * 0.3  # slow, so the lane stays a lane
+            vel = Vec2(math.cos(angle) * speed, math.sin(angle) * speed)
+        rocks.append(PolygonObstacle(id=f"b{o.id}", polygon=poly, velocity=vel))
+    world = ContinuousWorld(width=width, height=height, obstacles=placed + rocks)
+    world.generation = 0
+    return world, inside

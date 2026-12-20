@@ -67,6 +67,7 @@ def spawn_groups(
     vision_kind: str = "circle",
     vision_radius: float = 6.0,
     radius: float = 0.35,
+    keep_out: tuple[float, float] | None = None,
 ) -> list[Agent]:
     """`k` clumps of ships from different places, like k player selections.
 
@@ -74,16 +75,27 @@ def spawn_groups(
     share goal 1, and so on, so some groups go to the same place from
     different starts (they can share work) and others cross their paths.
     Every goal is at least a third of the map's diagonal from its groups.
+    `keep_out` is a band of x (as fractions of the width) where no clump starts.
     """
     vision = make_vision(vision_kind, radius=vision_radius)
     k = max(1, min(k, n))
     size = world.world_size
     far = 0.33 * (size.x**2 + size.y**2) ** 0.5
+    def sample() -> Vec2:
+        if keep_out is None:
+            return _sample_pos(world, rng, radius)
+        lo, hi = keep_out[0] * size.x - 3.0, keep_out[1] * size.x + 3.0
+        for _ in range(200):
+            p = _sample_pos(world, rng, radius)
+            if not lo < p.x < hi:
+                return p
+        return p
+
     anchors: list[Vec2] = []
     for _ in range(k):
-        best = _sample_pos(world, rng, radius)
+        best = sample()
         for _ in range(30):  # spread the start clumps out
-            cand = _sample_pos(world, rng, radius)
+            cand = sample()
             if min((cand.dist(a) for a in anchors), default=1e9) > min((best.dist(a) for a in anchors), default=1e9):
                 best = cand
         anchors.append(best)

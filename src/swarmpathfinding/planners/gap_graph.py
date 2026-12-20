@@ -74,6 +74,8 @@ TRAFFIC_WINDOW = 4.0  # bookings older than this (relative to a ship's own time)
 GOAL = -1  # node id of the goal in the search
 JOIN_SLACK = 0.1  # a ship joins a highway at once when it is within 10% of a lower bound on any route
 DELAUNAY, POCKET, MOUTH = 0, 1, 2  # Gap.kind
+LOCAL_MAX = 12  # more rocks found or forgotten at once than this: rebuild the whole graph
+LOCAL_UPDATES = True  # still fields: add and remove rocks in place instead of rebuilding
 
 
 @dataclass(slots=True)
@@ -115,6 +117,7 @@ def _rock_shapes(belief: BeliefMap, radius: float, now: float):
     uncertainty bucket when it has been out of sight for another 0.25 s."""
     cache = belief.derived.setdefault("gap_shapes", {})
     ids, shapes, vels, sigs, solids, pockets = [], [], [], [], [], []
+    todo: list = []  # convex rocks: (index, cached outline, drift offset or None, uncertainty bucket)
     for rec in belief.obstacles.values():
         if len(rec.vertices) < 3:
             continue
@@ -129,23 +132,23 @@ def _rock_shapes(belief: BeliefMap, radius: float, now: float):
             base = planning_polygon(rec, t0, coast=False).buffer(radius + MARGIN, quad_segs=2)
             concave = not is_convex(np.array([(v.x, v.y) for v in rec.vertices]))
             hull, tris = (base, []) if not concave or base.is_empty else _hull_and_pockets(base)
-            hit = (sig, radius, base, t0, hull, tris)
+            hit = (sig, radius, base, t0, hull, tris, base.is_empty)
             cache[rec.id] = hit
         base, t_ref, hull, tris = hit[2], hit[3], hit[4], hit[5]
-        if base.is_empty:
+        if hit[6]:
             continue
         dt = now - t_ref
-        moved = (vx or vy) and dt != 0
+        moved = bool((vx or vy) and dt != 0)
         d = (vx * dt, vy * dt)
-        solid = shapely.transform(base, lambda c, d=d: c + d) if moved else base
-        shape = solid if hull is base else (shapely.transform(hull, lambda c, d=d: c + d) if moved else hull)
-        tris = [t + np.array(d) for t in tris] if moved else tris
-        grow = rec.uncertainty(now)
-        bucket = round(grow * 4) / 4
-        if bucket > 0:
-            if shape is solid:
-                shape = solid = solid.buffer(bucket, quad_segs=1)
-            else:
+        bucket = round(rec.uncertainty(now) * 4) / 4
+        if hull is base:  # convex: moved and grown below, all at once
+            todo.append((len(ids), base, d if moved else None, bucket))
+            solid = shape = base
+        else:
+            solid = shapely.transform(base, lambda c, d=d: c + d) if moved else base
+            shape = shapely.transform(hull, lambda c, d=d: c + d) if moved else hull
+            tris = [t + np.array(d) for t in tris] if moved else tris
+            if bucket > 0:
                 solid = solid.buffer(bucket, quad_segs=1)
                 shape, tris = _hull_and_pockets(solid)
         ids.append(rec.id)
@@ -154,6 +157,19 @@ def _rock_shapes(belief: BeliefMap, radius: float, now: float):
         sigs.append((sig, bucket))
         solids.append(solid)
         pockets.append(tris)
+    # Convex rocks (nearly all): translate every drifting one along its drift in
+    # one call, then grow the ones out of sight by their uncertainty in another.
+    mv = [t for t in todo if t[2] is not None]
+    if mv:
+        geoms = np.array([t[1] for t in mv], dtype=object)
+        off = np.repeat(np.array([t[2] for t in mv], dtype=float), shapely.get_num_coordinates(geoms), axis=0)
+        for (k, *_), g in zip(mv, shapely.transform(geoms, lambda c: c + off).tolist()):
+            shapes[k] = solids[k] = g
+    gr = [t for t in todo if t[3] > 0]
+    if gr:
+        geoms = np.array([shapes[t[0]] for t in gr], dtype=object)
+        for (k, *_), g in zip(gr, shapely.buffer(geoms, np.array([t[3] for t in gr]), quad_segs=1).tolist()):
+            shapes[k] = solids[k] = g
     return ids, shapes, vels, sigs, solids, pockets
 
 
@@ -201,6 +217,39 @@ def _cluster_concave(shapes: list, solids: list, pockets: list) -> set[int]:
 POCKET_MIN_AREA = 0.05  # bays smaller than this (in grown space) are ignored
 
 
+def _corner_sites(sites: np.ndarray, corners: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Site index of every triangle corner (coordinates rounded alike), and
+    which triangles have all three corners at sites (the rest are dropped)."""
+    if not len(corners):
+        return np.zeros((0, 3), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    key = sites[:, 0] + 1j * sites[:, 1]
+    order = np.argsort(key, kind="stable")
+    sk = key[order]
+    ck = (corners[..., 0] + 1j * corners[..., 1]).reshape(-1)
+    pos = np.clip(np.searchsorted(sk, ck), 0, len(sk) - 1)
+    # the first site with exactly these coordinates (as a dict lookup would give the last; sites are distinct)
+    found = sk[pos] == ck
+    idx = order[pos].reshape(-1, 3)
+    ok = found.reshape(-1, 3).all(axis=1)
+    return idx[ok], np.nonzero(ok)[0]
+
+
+def _orient(a, b, c) -> float:
+    return float((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+
+
+def _in_circle(sites: np.ndarray, tri, p: np.ndarray) -> bool:
+    """Is p strictly inside the circumcircle of triangle `tri` (site indices)?"""
+    a, b, c = sites[tri[0]], sites[tri[1]], sites[tri[2]]
+    if _orient(a, b, c) < 0:
+        b, c = c, b
+    ax, ay = a[0] - p[0], a[1] - p[1]
+    bx, by = b[0] - p[0], b[1] - p[1]
+    cx, cy = c[0] - p[0], c[1] - p[1]
+    det = (ax * ax + ay * ay) * (bx * cy - cx * by) - (bx * bx + by * by) * (ax * cy - cx * ay) + (cx * cx + cy * cy) * (ax * by - bx * ay)
+    return det > 1e-9
+
+
 def _hull_and_pockets(solid):
     """A grown concave rock's convex hull, and the free space between the two
     (its bays and tunnels) as constrained-Delaunay triangles, one (k, 3, 2)
@@ -245,39 +294,41 @@ class GapGraph:
                 k_border += 1
                 vels.append((0.0, 0.0))
         self.ids = ids
+        self.rock = [True] * self.n_rocks + [False] * k_border  # site i is a rock (else a border post)
         self.shapes = shapes
         self.vels = np.array(vels, dtype=float).reshape(-1, 2)
-        self.sites = np.array(sites, dtype=float)
+        self.sites = np.array(sites, dtype=float).reshape(-1, 2)
         if shapes:
             shapely.prepare(shapes)
         self.tree = shapely.STRtree(shapes) if shapes else None
         # triangulate; map triangle corners back to site indices (vectorised)
-        lookup = {(round(x, 6), round(y, 6)): i for i, (x, y) in enumerate(sites)}
-        tris = shapely.get_parts(shapely.delaunay_triangles(MultiPoint(sites)))
+        tris = shapely.get_parts(shapely.delaunay_triangles(shapely.multipoints(self.sites)))
         corners = np.round(shapely.get_coordinates(tris), 6).reshape(-1, 4, 2)[:, :3, :] if len(tris) else np.zeros((0, 3, 2))
-        self.faces: list[tuple[int, int, int]] = []
-        keep = []
+        idx_arr, keep = _corner_sites(np.round(self.sites, 6), corners)
+        self.faces: list[tuple[int, int, int]] = [tuple(t) for t in idx_arr.tolist()]
         self.gaps: list[Gap] = []
         self.face_gaps: list[list[int]] = []
         edge_of: dict[tuple[int, int], int] = {}
-        for t, tri in enumerate(corners.tolist()):
-            idx = [lookup.get((x, y)) for x, y in tri]
-            if any(i is None for i in idx):
-                continue
-            f = len(self.faces)
-            self.faces.append(tuple(idx))
-            keep.append(t)
-            mine = []
-            for u, v in ((idx[0], idx[1]), (idx[1], idx[2]), (idx[2], idx[0])):
-                key = (min(u, v), max(u, v))
-                g = edge_of.get(key)
-                if g is None:
-                    g = len(self.gaps)
-                    edge_of[key] = g
-                    self.gaps.append(Gap(*key))
-                self.gaps[g].faces.append(f)
-                mine.append(g)
-            self.face_gaps.append(mine)
+        if len(idx_arr):
+            # every triangle's three edges (u-v, v-w, w-u), numbered by first appearance
+            e = np.stack([idx_arr, np.roll(idx_arr, -1, axis=1)], axis=2).reshape(-1, 2)
+            e.sort(axis=1)
+            code = e[:, 0].astype(np.int64) * (len(self.sites) + 1) + e[:, 1]
+            _, first, inv = np.unique(code, return_index=True, return_inverse=True)
+            order = np.argsort(first, kind="stable")
+            rank = np.empty(len(order), dtype=np.int64)
+            rank[order] = np.arange(len(order))
+            gid = rank[inv.reshape(-1)]
+            ends = e[first[order]].tolist()
+            self.gaps = [Gap(u, v) for u, v in ends]
+            edge_of = {(u, v): g for g, (u, v) in enumerate(ends)}
+            fg = gid.reshape(-1, 3).tolist()
+            self.face_gaps = fg
+            gaps = self.gaps
+            for f, mine in enumerate(fg):
+                for g in mine:
+                    gaps[g].faces.append(f)
+        keep = keep.tolist()
         self.face_polys = list(tris[keep]) if keep else []
         self.face_tree = shapely.STRtree(self.face_polys) if self.face_polys else None
         self.edge_of = edge_of
@@ -294,7 +345,9 @@ class GapGraph:
             self.old_fields = dict(list({**prev.old_fields, **prev.fields}.items())[-32:])
             prev.old_fields = {}  # (so old graphs are not kept alive in a chain)
         self._split: dict = {}
-        self.n_tri = len(self.faces)  # Delaunay triangles; pocket triangles come after
+        self.n_tri = len(self.faces)  # Delaunay triangles; pocket triangles come after (in a fresh graph)
+        self.is_pocket = [False] * self.n_tri
+        self.local_updates = 0  # rocks added or removed in place since the graph was built
         if prev is not None:
             self._inherit(prev)
         self.pocket_tris: list[np.ndarray] = []  # for drawing: every pocket's triangles
@@ -308,6 +361,8 @@ class GapGraph:
         all new triangle edges) are measured again lazily, when a search needs
         them. The third-rock check is redone for every gap (it is cheap)."""
         dt = self.now - prev.now
+        moving = self.vels.any(axis=1).tolist()
+        vels = self.vels.tolist()
         for g, key in enumerate(self.key_of):
             og = prev.index_of.get(key)
             if og is None:
@@ -322,17 +377,305 @@ class GapGraph:
             gap.built = True
             self.inherited += 1
             if old.p is None:
-                if self.vels[gap.a].any() or self.vels[gap.b].any():
+                if moving[gap.a] or moving[gap.b]:
                     gap.built = False  # closed but drifting: it may have opened
                     self.inherited -= 1
                 continue
             p, q = (old.p, old.q) if prev.ids[old.a] == ia else (old.q, old.p)
-            p2 = p + self.vels[gap.a] * dt
-            q2 = q + self.vels[gap.b] * dt
+            if moving[gap.a] or moving[gap.b]:
+                (vax, vay), (vbx, vby) = vels[gap.a], vels[gap.b]
+                p2 = np.array([p[0] + vax * dt, p[1] + vay * dt])
+                q2 = np.array([q[0] + vbx * dt, q[1] + vby * dt])
+                dx2, dy2 = q2[0] - p2[0], q2[1] - p2[1]
+                dx, dy = q[0] - p[0], q[1] - p[1]
+                width = max(0.0, old.width + (math.sqrt(dx2 * dx2 + dy2 * dy2) - math.sqrt(dx * dx + dy * dy)))
+            else:
+                p2, q2, width = p.copy(), q.copy(), old.width
             gap.p, gap.q = p2, q2
-            gap.width = max(0.0, old.width + float(np.linalg.norm(q2 - p2) - np.linalg.norm(q - p)))
+            gap.width = width
             if gap.width < 1e-3:
                 gap.p = gap.q = None
+
+    # ------------------------------------------------------- local updates
+
+    def update(self, belief: BeliefMap, now: float) -> bool:
+        """Change the graph in place for rocks the fleet has just found or
+        forgotten, when no known rock drifts: each new rock's site is inserted
+        into the triangulation (only the triangles whose circumcircle holds it
+        are redone) and each forgotten one is taken out (only its own
+        triangles are redone). Every other triangle and gap keeps its index
+        and measurement, and the highways keep every part that is still
+        provably the best way (see `_prune_fields`). Returns False, changing
+        nothing, when the change is not local enough (concave rocks involved,
+        many rocks at once); the caller then rebuilds the whole graph."""
+        ids, shapes, vels, sigs, solids, _pockets = _rock_shapes(belief, self.radius, now)
+        if any(v[0] or v[1] for v in vels):
+            return False
+        new_sig = dict(zip(ids, sigs))
+        if len(self.shapes) < len(self.ids):  # shapes and solids are per site from here on (border posts: None)
+            self.shapes = self.shapes + [None] * (len(self.ids) - len(self.shapes))
+            self.solids = self.solids + [None] * (len(self.ids) - len(self.solids))
+        index = {rid: i for i, rid in enumerate(self.ids) if self.rock[i] and self.shapes[i] is not None}
+        gone = [rid for rid in index if new_sig.get(rid) != self.sig.get(rid)]
+        added = [k for k, rid in enumerate(ids) if rid not in index or new_sig[rid] != self.sig.get(rid)]
+        if not gone and not added:
+            self.now = now
+            return True
+        if len(gone) + len(added) > LOCAL_MAX:
+            return False
+        concave = [i for i in range(len(self.shapes)) if self.shapes[i] is not None and self.shapes[i] is not self.solids[i]]
+        hulls = [self.shapes[i] for i in concave]
+        for k in added:
+            if shapes[k] is not solids[k] or any(shapes[k].intersects(hl) for hl in hulls):
+                return False  # a concave rock, or a rock in a concave rock's bay: its cluster changes
+            x, y = shapely.get_coordinates(shapely.centroid(shapes[k]))[0]
+            if not (0.0 < x < self.width and 0.0 < y < self.height):
+                return False
+        for rid in gone:
+            if index[rid] in concave or self._near_pocket(self.shapes[index[rid]]):
+                return False
+        # Work on a copy of the triangulation's bookkeeping, so a failed step
+        # leaves the graph untouched.
+        saved = (list(self.faces), list(self.face_gaps), list(self.face_polys), list(self.is_pocket), dict(self.edge_of),
+                 [(g.faces[:], g.p, g.q, g.width, g.built, g.checked) for g in self.gaps], len(self.gaps),
+                 list(self.sites), list(self.ids), list(self.rock), list(self.shapes), list(self.solids), dict(self.index_of),
+                 len(self.key_of), self.vels)
+        changed_shapes = []
+        removed = []
+        ok = True
+        for rid in gone:
+            i = index[rid]
+            changed_shapes.append(self.shapes[i])
+            removed.append(self.shapes[i])
+            if not self._remove_site(i):
+                ok = False
+                break
+        if ok:
+            for k in added:
+                if not self._insert_site(ids[k], shapes[k]):
+                    ok = False
+                    break
+                changed_shapes.append(shapes[k])
+        if not ok:
+            (self.faces, self.face_gaps, self.face_polys, self.is_pocket, self.edge_of, gstate, n_gaps,
+             self.sites, self.ids, self.rock, self.shapes, self.solids, self.index_of, n_keys, self.vels) = saved
+            del self.gaps[n_gaps:]
+            del self.key_of[n_keys:]
+            for g, (fs, p, q, w, b, c) in zip(self.gaps, gstate):
+                g.faces, g.p, g.q, g.width, g.built, g.checked = fs, p, q, w, b, c
+            self.sites = np.array(self.sites, dtype=float).reshape(-1, 2)
+            return False
+        self.sig = new_sig
+        self.now = now
+        live = [g for g in self.shapes if g is not None]
+        self.tree = shapely.STRtree(self.shapes) if live else None
+        self.face_tree = shapely.STRtree(self.face_polys)
+        # Gaps whose measurement a changed rock can touch are measured again lazily.
+        touched_faces: set[int] = set()
+        for shp in changed_shapes:
+            touched_faces.update(int(f) for f in self.face_tree.query(shp, predicate="intersects"))
+        reset: set[int] = set()
+        for f in touched_faces:
+            for g in self.face_gaps[f]:
+                gap = self.gaps[g]
+                if gap.kind == DELAUNAY and gap.built:
+                    gap.built = gap.checked = False
+                    gap.p = gap.q = None
+                    gap.width = 0.0
+                    reset.add(g)
+        self._prune_fields(reset, [s for k, s in enumerate(shapes) if k in set(added)], removed)
+        self.local_updates += len(gone) + len(added)
+        return True
+
+    def _near_pocket(self, shape) -> bool:
+        """Does `shape` touch a triangle next to a pocket (a mouth's outside)?"""
+        for f in self.face_tree.query(shape, predicate="intersects"):
+            if any(self.gaps[g].kind for g in self.face_gaps[int(f)]):
+                return True
+        return False
+
+    def _new_gap(self, u: int, v: int) -> int:
+        key = (min(u, v), max(u, v))
+        g = self.edge_of.get(key)
+        if g is None:
+            g = len(self.gaps)
+            self.edge_of[key] = g
+            self.gaps.append(Gap(*key))
+            a, b = self.ids[key[0]], self.ids[key[1]]
+            tag = (a, b) if a <= b else (b, a)
+            self.key_of.append(tag)
+            self.index_of[tag] = g
+        return g
+
+    def _add_face(self, tri: tuple[int, int, int]) -> int:
+        f = len(self.faces)
+        self.faces.append(tri)
+        self.is_pocket.append(False)
+        self.face_polys.append(shapely.Polygon(self.sites[list(tri)]))
+        mine = []
+        for u, v in ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])):
+            g = self._new_gap(u, v)
+            self.gaps[g].faces.append(f)
+            mine.append(g)
+        self.face_gaps.append(mine)
+        return f
+
+    def _kill_faces(self, dead: set[int]) -> None:
+        for f in dead:
+            for g in self.face_gaps[f]:
+                gap = self.gaps[g]
+                gap.faces = [o for o in gap.faces if o != f]
+                if not gap.faces:  # inside the redone region: gone
+                    gap.p = gap.q = None
+                    gap.width = 0.0
+                    gap.built = gap.checked = True
+                    key = (min(gap.a, gap.b), max(gap.a, gap.b))
+                    if self.edge_of.get(key) == g:
+                        del self.edge_of[key]
+                    tag = self.key_of[g]
+                    if self.index_of.get(tag) == g:
+                        del self.index_of[tag]
+            self.faces[f] = None
+            self.face_polys[f] = None
+            self.face_gaps[f] = []
+
+    def _insert_site(self, rid: str, shape) -> bool:
+        """Bowyer-Watson: add a rock's site, redoing only the triangles whose
+        circumcircle holds it (the rest of a Delaunay triangulation stays)."""
+        p = np.asarray(shapely.get_coordinates(shapely.centroid(shape))[0], dtype=float)
+        hits = [int(f) for f in self.face_tree.query(Point(p), predicate="intersects") if not self.is_pocket[int(f)]]
+        if not hits:
+            return False
+        live = np.array([not (r and shp is None) for r, shp in zip(self.rock, self.shapes)], dtype=bool)
+        if float(np.min(np.linalg.norm(self.sites[live] - p, axis=1))) < 1e-6:
+            return False  # on top of another site
+        cavity = {hits[0]}
+        stack = [hits[0]]
+        while stack:
+            f = stack.pop()
+            for g in self.face_gaps[f]:
+                gap = self.gaps[g]
+                if gap.kind:
+                    return False  # next to a pocket mouth
+                for o in gap.faces:
+                    if o not in cavity and not self.is_pocket[o] and _in_circle(self.sites, self.faces[o], p):
+                        cavity.add(o)
+                        stack.append(o)
+        boundary = []
+        for f in cavity:
+            for g in self.face_gaps[f]:
+                gap = self.gaps[g]
+                if gap.kind:
+                    return False
+                if not any(o in cavity for o in gap.faces if o != f):
+                    boundary.append((gap.a, gap.b))
+        k = len(self.ids)
+        self.ids.append(rid)
+        self.rock.append(True)
+        self.shapes.append(shape)
+        self.solids.append(shape)
+        self.sites = np.vstack([self.sites, p[None, :]])
+        self.vels = np.vstack([self.vels, np.zeros((1, 2))])
+        shapely.prepare(shape)
+        self._kill_faces(cavity)
+        for u, v in boundary:
+            if abs(_orient(self.sites[u], self.sites[v], p)) < 1e-12:
+                return False  # degenerate (the site on a hull edge)
+            self._add_face((u, v, k))
+        return True
+
+    def _remove_site(self, i: int) -> bool:
+        """Take a forgotten rock's site out: its triangles are replaced by the
+        Delaunay triangles of their outer corners that lie in the hole."""
+        star = {f for f, tri in enumerate(self.faces) if tri is not None and i in tri}
+        if not star or any(self.is_pocket[f] for f in star):
+            return False
+        if any(self.gaps[g].kind for f in star for g in self.face_gaps[f]):
+            return False
+        hole = shapely.union_all([self.face_polys[f] for f in star])
+        link = sorted({v for f in star for v in self.faces[f] if v != i})
+        pts = self.sites[link]
+        tris = shapely.get_parts(shapely.delaunay_triangles(MultiPoint(pts)))
+        lookup = {(round(float(x), 6), round(float(y), 6)): v for v, (x, y) in zip(link, pts.tolist())}
+        new = []
+        area = 0.0
+        inner = hole.buffer(1e-7)
+        for t in tris:
+            if not inner.contains(t.representative_point()):
+                continue
+            corners = np.round(np.asarray(t.exterior.coords)[:3], 6).tolist()
+            idx = [lookup.get((x, y)) for x, y in corners]
+            if any(v is None for v in idx):
+                return False
+            new.append(tuple(idx))
+            area += t.area
+        if abs(area - hole.area) > 1e-6 * max(1.0, hole.area):
+            return False  # the hole is not covered exactly (degenerate corners)
+        self._kill_faces(star)
+        self.shapes[i] = None
+        self.solids[i] = None
+        for tri in new:
+            self._add_face(tri)
+        return True
+
+    def _prune_fields(self, reset: set[int], added: list, removed: list) -> None:
+        """Keep the parts of every highway that are still provably the best
+        way after rocks were added or removed in place. A new rock only makes
+        other ways longer, so a highway stretch survives unless it crosses a
+        gap that was redone or re-measured, or the new rock lies on its line.
+        A forgotten rock can open a shortcut: a stretch survives only if its
+        cost to go is no more than the shortest way through the freed space
+        could be (straight to the rock's bounding circle and on to the goal).
+        A stretch whose onward part is dropped is dropped too."""
+        if not self.fields:
+            return
+        circles = []
+        for shp in removed:
+            x0, y0, x1, y1 = shp.bounds
+            c = np.array([(x0 + x1) * 0.5, (y0 + y1) * 0.5])
+            circles.append((c, 0.5 * math.hypot(x1 - x0, y1 - y0)))
+        for fld in self.fields.values():
+            if not fld.togo:
+                continue
+            keys = list(fld.togo)
+            bad = set()
+            for g in keys:
+                gap = self.gaps[g]
+                if g in reset or not gap.faces or self.faces[fld.exit[g]] is None:
+                    bad.add(g)
+                    continue
+                for c, r in circles:
+                    lb = float(np.linalg.norm(fld.at[g] - c)) + float(np.linalg.norm(fld.goal - c)) - 2.0 * r
+                    if fld.togo[g] > lb + 1e-9:
+                        bad.add(g)
+                        break
+            if added:
+                rest = [g for g in keys if g not in bad]
+                if rest:
+                    ends = [fld.goal if fld.nxt[g] == GOAL else fld.at[fld.nxt[g]] for g in rest]
+                    legs = shapely.linestrings([[fld.at[g], e] for g, e in zip(rest, ends)])
+                    hit = np.zeros(len(rest), dtype=bool)
+                    for shp in added:
+                        hit |= shapely.intersects(legs, shp)
+                    bad.update(g for g, h in zip(rest, hit.tolist()) if h)
+            if not bad:
+                continue
+            memo: dict[int, bool] = {}
+            for g in keys:
+                # a stretch survives only if the whole highway after it does
+                walk = []
+                x = g
+                while x not in memo and x != GOAL and x in fld.togo:
+                    memo[x] = False  # (guards against loops)
+                    walk.append(x)
+                    x = fld.nxt[x]
+                good = x == GOAL or memo.get(x, False)
+                for y in reversed(walk):
+                    good = good and y not in bad
+                    memo[y] = good
+            for g in keys:
+                if not memo[g]:
+                    del fld.togo[g], fld.nxt[g], fld.at[g], fld.exit[g]
 
     def _add_pockets(self, pockets: list) -> None:
         """Hook each concave rock's pockets into the graph (docs/09). Every
@@ -356,6 +699,7 @@ class GapGraph:
                 for t, tri in enumerate(tris):
                     f = first + t
                     self.faces.append((i, i, i))
+                    self.is_pocket.append(True)
                     self.face_gaps.append([])
                     self.face_polys.append(shapely.Polygon(tri))
                     for u, v in ((0, 1), (1, 2), (2, 0)):
@@ -400,11 +744,11 @@ class GapGraph:
     def _build(self, gap: Gap) -> Gap:
         gap.built = True
         a, b = gap.a, gap.b
-        rock_a, rock_b = a < self.n_rocks, b < self.n_rocks
+        rock_a, rock_b = self.rock[a], self.rock[b]
         if not rock_a and not rock_b and self._same_side(a, b):
             return gap  # along the map edge: a wall
         seg = LineString([self.sites[a], self.sites[b]])
-        cut = [self.shapes[i] for i in (a, b) if i < self.n_rocks]
+        cut = [self.shapes[i] for i in (a, b) if self.rock[i]]
         free = seg.difference(shapely.union_all(cut)) if cut else seg
         if free.is_empty:
             return gap  # the two grown rocks touch: closed
@@ -442,7 +786,8 @@ class GapGraph:
         hits = self.face_tree.query(Point(pt), predicate="intersects")
         if not len(hits):
             return None
-        return int(max(hits)) if int(max(hits)) >= self.n_tri else int(hits[0])
+        pockets = [int(f) for f in hits if self.is_pocket[int(f)]]
+        return max(pockets) if pockets else int(hits[0])
 
     def line_clear(self, a: np.ndarray, b: np.ndarray) -> bool:
         """Can a ship fly straight from a to b without touching a remembered
@@ -451,14 +796,18 @@ class GapGraph:
         margin, or a goal parked close to a rock, still counts as clear."""
         if self.tree is None:
             return True
-        line = LineString([a, b])
-        return not any(self.core(int(i)).intersects(line) for i in self.tree.query(line, predicate="intersects"))
+        line = LineString(np.array([a, b], dtype=float))
+        hits = self.tree.query(line)  # bounding boxes only: a core lies inside its rock's box
+        if not len(hits):
+            return True
+        return not shapely.intersects(np.array([self.core(int(i)) for i in hits], dtype=object), line).any()
 
     def core(self, i: int):
         """Rock i grown by a little less than the ship radius (MARGIN shaved off, and 0.05)."""
         hit = self._cores.get(i)
         if hit is None:
             hit = self._cores[i] = self.solids[i].buffer(-(MARGIN + 0.05), quad_segs=1)
+            shapely.prepare(hit)
         return hit
 
     def crossable(self, face: int, g: int, g2: int) -> bool:
@@ -468,13 +817,13 @@ class GapGraph:
         rock against the map border, or a long rock lying across the
         triangle), it splits the triangle and the way is shut."""
         ga, gb = self.gaps[g], self.gaps[g2]
-        if face >= self.n_tri or ga.kind or gb.kind:
+        if self.is_pocket[face] or ga.kind or gb.kind:
             return True  # pocket triangles hold no rock corner; a mouth is entered from outside the hull
         shared = {ga.a, ga.b} & {gb.a, gb.b}
         if len(shared) != 1:
             return True
         x = shared.pop()
-        if x >= self.n_rocks:
+        if not self.rock[x]:
             return True
         key = (face, x)
         hit = self._split.get(key)
@@ -492,7 +841,7 @@ class GapGraph:
         e = b - a
         want = e[0] * (pt[1] - a[1]) - e[1] * (pt[0] - a[0])
         for f in gap.faces:
-            if f >= self.n_tri:
+            if self.is_pocket[f]:
                 continue
             third = next((v for v in self.faces[f] if v not in (gap.a, gap.b)), None)
             if third is None:
@@ -560,14 +909,14 @@ class GapGraph:
         va, vb = self.vels[gap.a], self.vels[gap.b]
         if not (va.any() or vb.any()):
             return gap.width
-        if gap.a < self.n_rocks and gap.b < self.n_rocks:
+        if self.rock[gap.a] and self.rock[gap.b]:
             from shapely.affinity import translate
 
             sa = translate(self.shapes[gap.a], *(va * dt))
             sb = translate(self.shapes[gap.b], *(vb * dt))
             return float(sa.distance(sb))
         # rock against the border: it closes the gap by however far it drifts towards the border site
-        rock = gap.a if gap.a < self.n_rocks else gap.b
+        rock = gap.a if self.rock[gap.a] else gap.b
         border = gap.b if rock == gap.a else gap.a
         towards = self.sites[border] - self.sites[rock]
         towards /= np.linalg.norm(towards) or 1.0
@@ -646,9 +995,10 @@ def graph_field(graph: GapGraph, goal: np.ndarray, fg: int, horizon: float) -> G
 def gap_graph(belief: BeliefMap, radius: float, now: float) -> GapGraph:
     """One graph shared by every planner instance and every ship.
 
-    It is rebuilt when a rock is discovered or forgotten, and while any known
-    rock drifts also every REBUILD_S seconds so the drift is followed (the
-    highways are carried over to it). A still field keeps its graph and fields. A rock seen slightly off its
+    When a rock is discovered or forgotten in a still field, the graph is
+    changed in place round it (`GapGraph.update`). It is rebuilt when that is
+    not possible, and while any known rock drifts also every REBUILD_S seconds
+    so the drift is followed (the highways are carried over to it). A still field keeps its graph and fields. A rock seen slightly off its
     predicted track (which bumps the belief many times a second in fog) waits
     for the next scheduled rebuild: rebuilding on every bump made most frames
     that planned pay ~20 ms for a fresh graph plus re-measuring its gaps."""
@@ -658,6 +1008,9 @@ def gap_graph(belief: BeliefMap, radius: float, now: float) -> GapGraph:
     if hit is not None and hit[0] == key:
         return hit[1]
     prev = hit[1] if hit is not None and hit[1].radius == radius else None
+    if LOCAL_UPDATES and prev is not None and not moving and hit[0][2] == 0 and prev.update(belief, now):
+        belief.derived["gap_graph"] = (key, prev)
+        return prev
     graph = GapGraph(belief, radius, now, prev)
     belief.derived["gap_graph"] = (key, graph)
     return graph
@@ -1067,7 +1420,7 @@ class GapGraphPlanner(BasePathfinder):
                 entered = [f for f in gap.faces if f in nxt]
                 mid = (gap.p + gap.q) * 0.5
                 if gap.kind == MOUTH:
-                    inward = bool(entered) and entered[0] >= graph.n_tri
+                    inward = bool(entered) and graph.is_pocket[entered[0]]
                     far = mid + gap.out * (-0.5 if inward else 0.5)
                 elif entered:
                     far = np.asarray(graph.face_polys[entered[0]].centroid.coords[0], float)
@@ -1096,8 +1449,8 @@ class GapGraphPlanner(BasePathfinder):
         layer = pygame.Surface(surface.get_size(), pygame.SRCALPHA)
         # Concave rocks (docs/09): the hull the triangulation sees (yellow) and
         # the pocket meshes inside it (purple); mouths are drawn thicker below.
-        for i in range(graph.n_rocks):
-            if graph.shapes[i] is not graph.solids[i] and graph.shapes[i].geom_type == "Polygon":
+        for i in range(len(graph.shapes)):
+            if graph.shapes[i] is not None and graph.shapes[i] is not graph.solids[i] and graph.shapes[i].geom_type == "Polygon":
                 ring = [camera.local(Vec2(float(x), float(y))) for x, y in graph.shapes[i].exterior.coords]
                 pygame.draw.lines(layer, (255, 209, 102, 110), True, ring, 1)
         for tris in graph.pocket_tris:
@@ -1105,7 +1458,7 @@ class GapGraphPlanner(BasePathfinder):
                 pts = [camera.local(Vec2(float(x), float(y))) for x, y in tri]
                 pygame.draw.lines(layer, (199, 125, 255, 70), True, pts, 1)
         for gap in graph.gaps:
-            if gap.a >= graph.n_rocks and gap.b >= graph.n_rocks and graph._same_side(gap.a, gap.b):
+            if not gap.faces or (not graph.rock[gap.a] and not graph.rock[gap.b] and graph._same_side(gap.a, gap.b)):
                 continue  # along the map edge
             a, b = graph.sites[gap.a], graph.sites[gap.b]
             if not gap.built:
