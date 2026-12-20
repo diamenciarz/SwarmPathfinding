@@ -414,7 +414,7 @@ Stan's asks: let ships slow down for difficult corners, and compare A* with the 
 ![planner comparison](img/planner-comparison.png)
 
 What it shows:
-- **Weighted A\* is cheaper to run in every scenario**: 1.3-6x less planning time per frame, and a lower worst 5%. Fleet routes, straight lines through unseen space, and stopping once the goal is in view keep its searches small. (The chart shows A* after the shut-in goal fix in the next section; the gap graph rows were not affected by it.)
+- **Weighted A\* was cheaper to run in every scenario** (before the route-check fix in the last section; the chart now shows the gap graph after that fix): 1.3-6x less planning time per frame, and a lower worst 5%. Fleet routes, straight lines through unseen space, and stopping once the goal is in view keep its searches small. (The chart shows A* after the shut-in goal fix in the next section; the gap graph rows were not affected by it.)
 - **A\*'s weak spot was a search that fails** (fixed in the next section). Before the fix, on the drifting asteroid field (seed 1), a drifting rock shut the goal in: 213 searches failed, each flooding the whole grid (5 million expansions in 22 s), so the mean was 34 ms per frame and the worst 5% 180 ms. A failed gap-graph search is cheap, because the graph is small.
 - **The gap graph's cost is its graph upkeep under drift**: with drifting rocks its worst 5% is 4-16 ms (rebuilds every 0.5 s), against 1-3 ms for A*.
 - **The gap graph gives shorter trips in caves and around concave rocks** (10-25% shorter: 11.6 vs 14.2 s and 22.0 vs 27.5 s with one group). It routes through bays and tunnels on exact geometry, while A*'s grid closes gaps narrower than a cell and its paths hug cell corners.
@@ -442,3 +442,37 @@ Weighted A*, before → after (same matrix as above, slowing near rocks on):
 Arrivals and trip times are unchanged. Weighted A* now plans more cheaply than the gap graph in all 16 scenarios, by 1.3-6x per frame and 1.5-11x in the worst 5% of frames.
 
 **Rule.** Use weighted A* by default. The gap graph's remaining advantage is route quality round concave rocks and in caves: 10-30% shorter trips (caves 11.6 vs 14.2 s, belt with lane and concave rocks 18.5 vs 26.1 s, one group, still rocks). A pocket larger than 128 cells that is shut in (a big cave whose mouth closes) would still make A* flood the map.
+
+## Why the gap graph planned so often, and spam-clicking (2026-12-20)
+
+Stan's question: the gap graph searches a graph with far fewer steps than A*'s grid, so why is it slower? Is it the rebuilds, or that each plan is used once? Would it win when the graph is reused for many plans, such as players spam-clicking orders?
+
+**Per plan, the two cost about the same.** 40 ships, 4 groups, 60 s, seeds 1-3, ms per plan:
+
+| | gap graph: gaps expanded | µs per gap | A*: cells expanded | µs per cell |
+|---|---|---|---|---|
+| asteroids, still | 1.6-2.7 | 350 | 70 | 12 |
+| belt, still | 3.9 | 240 | 33 | 17 |
+| belt, drifting | 21 | 220 | 150 | 9 |
+
+The graph needs 10-25x fewer steps, but each step costs 20-30x more: it measures the gap's free stretch, checks the triangle can be crossed round the shared rock, books traffic, and tests whether the goal is in clear view, all shapely calls from Python (the clear-view test alone is ~40% of search time). A grid step is a few array reads. Highways already make most gap searches only a few steps long.
+
+**The real difference was the number of plans: a bug.** Every second each ship's route is checked against new map info, and that check used the planning grid. The grid's inflated 0.5 cells shut narrow gaps that the gap graph sees as open, so 84% (asteroids) to 96% (belt) of fresh gap routes were flagged as blocked the moment they were made, and every new sighting in fog replanned them all. A* routes are made on that grid and were flagged 0-3% of the time. Gap ships planned twice as often as A* ships on the asteroid field (1191 vs 566 plans).
+
+**Fix.** A gap route is checked with the gap graph's own rock cores (`GapGraphPlanner.route_rocks`). The polyline through slot points still touches a few rocks on purpose (legs round a rock corner, the last leg from where the goal came into view), so the rocks it touches at plan time are kept, and the route is flagged only when another rock cuts it. Plans on the still asteroid field went from 1191 to 548; on the still belt from 2877 to 1807.
+
+Gap graph, ms per frame before → after (75 s matrix above, chart redrawn): asteroids 0.35-1.52 → 0.17-0.42, belt 0.23-3.10 → 0.05-2.02, belt with lane 0.58-3.02 → 0.15-1.16, caves 0.08-0.87 → 0.04-0.25. Arrivals are unchanged within noise. Trips are 0-7% longer in most rows (belt with lane, one group, still: 18.5 → 24.0 s, still shorter than A*'s 26.1 s), since ships no longer pick up a slightly better route on every needless replan.
+
+**Spam-clicking.** One group gets a new goal every 0.5 s (360 orders per run). Planning plus route checks, in seconds over 3 × 60 s:
+
+| | no spam: gap graph | A* | spam: gap graph | A* |
+|---|---|---|---|---|
+| asteroids, still | 1.18 | 1.37 | 5.82 | 7.51 |
+| asteroids, drifting | 3.62 | 3.95 | 14.45 | 17.39 |
+| belt, still | 4.32 | 3.86 | 10.34 | 7.69 |
+| belt, drifting | 14.88 | 7.99 | 40.55 | 26.60 |
+
+So with the fix the gap graph is the cheaper planner on the sparse asteroid field, with or without spam-clicking (14-23% less), and A* stays cheaper in the dense belt (12-86% less), where the gap search takes 4-24 steps and drift rebuilds the graph every 0.5 s. Spam-clicking doesn't change the winner: both planners reuse their fleet routes or highways for a goal, and every new goal starts both from scratch.
+
+**What would make the gap graph cheaper still:** cache the clear-view test per (gap, goal) and the crossing test per triangle across plans, keep gap geometry in numpy instead of shapely objects, and skip the rebuild under drift when no drifting rock is near a known route.
+

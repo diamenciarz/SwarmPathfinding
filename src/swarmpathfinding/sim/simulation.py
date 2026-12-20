@@ -217,6 +217,7 @@ class Simulation:
         self.next_check: dict[int, float] = {}
         self.next_vision = 0.0
         self.routes: dict[int, PortalRoute] = {}  # portal steering, for planners that return gaps
+        self.route_base: dict[int, frozenset] = {}  # rocks a gap route touched when it was planned
         self.slots: dict[int, float] = {}  # each ship's place across a gap
         self.focus_group = 0  # the group the debug views follow (Tab in the lab)
         self.churn_rng = random.Random(0)
@@ -272,6 +273,7 @@ class Simulation:
         self.park_d = {}  # parked ship -> its distance to the goal when it parked
         self.next_vision = 0.0
         self.routes = {}
+        self.route_base = {}
         ranks: dict[int, int] = {}
         self.slots = {}
         for agent in self.scenario.agents:
@@ -554,11 +556,15 @@ class Simulation:
             self.plan_gen[aid] = sc.belief.generation
             self.park_d.pop(aid, None)
             self.routes.pop(aid, None)
+            self.route_base.pop(aid, None)
             if result.success and result.extra.get("portals"):
                 route = PortalRoute(result.extra["portals"], result.extra.get("t_plan", self.now), goal, self.slots.get(aid, 0.5), agent.pos)
                 route.truncated = bool(result.extra.get("truncated"))
                 self.routes[aid] = route
                 self.waypoints[aid] = route.points(self.now)
+                rocks_of = getattr(self.planner, "route_rocks", None)
+                if rocks_of is not None:
+                    self.route_base[aid] = rocks_of(sc.belief, [agent.pos, *self.waypoints[aid]], self.now)
             elif result.success and len(result.path) >= 2:
                 self.waypoints[aid] = list(result.path[1:])
             else:
@@ -587,6 +593,7 @@ class Simulation:
         assert sc is not None
         gen = sc.belief.generation
         grid = None
+        route_rocks = getattr(self.planner, "route_rocks", None)
         every = float(self.config.check_every_s)
         for agent in sc.agents:
             aid = agent.id
@@ -614,9 +621,19 @@ class Simulation:
                 continue
             if self.plan_gen.get(aid) == gen:
                 continue
+            pts = [agent.pos, *wps]
+            if route_rocks is not None and aid in self.route_base:
+                # A gap route threads gaps that the grid's inflated cells can
+                # shut, so the grid test below flagged ~90% of fresh gap routes
+                # and every bit of new map info replanned them all. Flag one
+                # only when a rock it did not touch at plan time now cuts it.
+                if route_rocks(sc.belief, pts, self.now) <= self.route_base[aid]:
+                    self.plan_gen[aid] = gen
+                else:
+                    self.dirty.append(aid)
+                continue
             if grid is None:
                 grid = plan_grid(sc.belief, agent.radius)
-            pts = [agent.pos, *wps]
             margin = grid.cell_size * 1.5 if sc.belief.kind == "continuous" else 0.0
             last = len(pts) - 2
             if any(
@@ -711,6 +728,7 @@ class Simulation:
             self.results.pop(agent.id, None)
             self.waypoints[agent.id] = []
             self.routes.pop(agent.id, None)
+            self.route_base.pop(agent.id, None)
             if agent.id not in self.dirty:
                 self.dirty.append(agent.id)
         sc.goals = tuple(dict.fromkeys(self.goal_for(a) for a in sc.agents))
