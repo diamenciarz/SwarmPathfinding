@@ -476,3 +476,13 @@ So with the fix the gap graph is the cheaper planner on the sparse asteroid fiel
 
 **What would make the gap graph cheaper still:** cache the clear-view test per (gap, goal) and the crossing test per triangle across plans, keep gap geometry in numpy instead of shapely objects, and skip the rebuild under drift when no drifting rock is near a known route.
 
+
+## Gap graph speedups tried (2026-12-20)
+
+Stan asked for the speedups suggested above. Measured on 40 ships, 4 groups, with and without spam-clicking, still and drifting rocks:
+- **Caching the goal-in-view test per graph**: same results bit for bit, but answers were reused only 11-28% of the time (ships reach a gap from slightly different points), and the gain was lost in timing noise (0-8%). Not kept.
+- **Classing each gap once per goal** (whole stretch sees the goal / none of it / test each point): 3x slower, since a (gap, goal) pair is rarely asked twice. Not kept.
+- **Route check on still rocks testing only newly seen rocks**: no measurable gain, and it changed results. Not kept.
+- **Rebuilding the graph every 1.0 s instead of 0.5 s while rocks drift** (`REBUILD_S`): 4-13% less planning plus route checks, with the same arrivals and no more rock hits (asteroids 3.90 → 3.39 s, belt 13.09 → 11.76 s, belt with spam-clicking 33.76 → 32.25 s, 3 seeds × 60 s). Kept.
+
+A gap step is a stack of small shapely calls from Python (clear view, gap measuring, crossing, traffic), so large gains would need a compiled rewrite with our own convex-rock geometry.
