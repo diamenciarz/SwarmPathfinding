@@ -261,3 +261,23 @@ def test_goal_fields_are_reused():
     # ships next to a ship that just planned take its route without planning (shared_plans)
     reused = pl.table_hits + sim.stats.shared_plans
     assert reused / max(1, pl.table_hits + pl.table_misses + sim.stats.shared_plans) > 0.3
+
+
+@pytest.mark.parametrize("planner", ["gap_graph", "weighted_a_star"])
+def test_group_order_shares_routes(planner):
+    """A player sends a clump of ships to one goal: ships next to one that just
+    planned take its route instead of searching again; ordinary replans don't."""
+    cfg = SimConfig(world_kind="continuous", map_kind="asteroids", starts="clump", density=0.12, n_agents=30,
+                    groups=1, seed=1, planner=planner, chassis="omni", avoidance="rollout", fow=False)
+    sim = Simulation(cfg)
+    while sim.now < 1.0:
+        sim.step(1 / 30, sync_plans=True)
+    assert sim.stats.shared_plans == 0  # start-up plans are not an order
+    w, h = sim.scenario.world.width, sim.scenario.world.height
+    p0 = sim.stats.plans
+    sim.order_goal(0, Vec2(w * 0.5, h * 0.5))
+    sim._plan_dirty(budget_ms=None)
+    assert sim.stats.shared_plans >= 10
+    assert sim.stats.plans - p0 + sim.stats.shared_plans <= 30
+    assert all(sim.results[a.id].success for a in sim.scenario.agents)
+    assert not sim.ordered

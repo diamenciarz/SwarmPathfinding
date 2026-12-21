@@ -201,6 +201,7 @@ class Simulation:
         self._round_due: dict[int, float] = {}  # ship -> next blocked-line check
         self._detours: dict[int, tuple] = {}  # ship -> (corner to steer round, the target it was for)
         self.dirty: list[int] = []
+        self.ordered: set[int] = set()  # ships given a new order and not yet planned (route sharing)
         self.plan_ms = 0.0
         self.record_focus_trace = False
         self.orca_debug = None  # OrcaDebug / AvoidDebug for the focus agent, when avoidance runs
@@ -300,6 +301,7 @@ class Simulation:
         self._detours.clear()
         self._sight_tree = None
         self.dirty = []
+        self.ordered = set()
         self.stats = SimStats(travelled={a.id: 0.0 for a in self.scenario.agents})
         self.planner = create_planner(c.planner)
         self.reveal()
@@ -534,9 +536,11 @@ class Simulation:
         cache: dict[tuple, PathResult] = {}
         incremental = bool(getattr(self.planner, "incremental", False))
         # Ships of one order standing together share a route (a player sends 50
-        # ships from one spot to one goal): a ship within SHARE_R of a ship
+        # ships from one spot to one goal): a ship just ordered, within SHARE_R of a ship
         # already planned in this call, with a clear line to it and to that
-        # route's first point, takes its route instead of searching. Each
+        # route's first point, takes its route instead of searching. Only on
+        # a fresh order: in later replans (ships jammed in a crowd) a shared
+        # route would keep the whole crowd on one choice instead of spreading. Each
         # still steers from where it is and books its own place in the gaps.
         leaders: dict[tuple, list] = {}
         adopt = getattr(self.planner, "adopt", None)
@@ -555,7 +559,7 @@ class Simulation:
             # incremental planners keep per-agent state, so they never share a result
             result = None if record or incremental else cache.get(key)
             gkey = (goal.x, goal.y)
-            if result is None and not record and not incremental and SHARE_R > 0.0:
+            if result is None and not record and not incremental and SHARE_R > 0.0 and aid in self.ordered:
                 for lpos, lres in leaders.get(gkey, ()):
                     if agent.pos.dist(lpos) > SHARE_R:
                         continue
@@ -579,6 +583,7 @@ class Simulation:
                 self._count_plan(result)
                 if result.success and len(result.path) >= 2:
                     leaders.setdefault(gkey, []).append((agent.pos, result))
+            self.ordered.discard(aid)
             self.results[aid] = result
             self.plan_gen[aid] = sc.belief.generation
             self.park_d.pop(aid, None)
@@ -756,6 +761,7 @@ class Simulation:
             self.waypoints[agent.id] = []
             self.routes.pop(agent.id, None)
             self.route_base.pop(agent.id, None)
+            self.ordered.add(agent.id)
             if agent.id not in self.dirty:
                 self.dirty.append(agent.id)
         forget = getattr(self.planner, "forget", None)
