@@ -516,3 +516,20 @@ Stan asked where the two methods stand, whether one is simply better, and for a 
 - **Worst frames**: the gap graph's worst 5% is higher under drift in dense fields (up to 12.8 vs 5.0 ms), from rebuilds.
 
 **Verdict.** Neither method is simply better. The gap graph is cheaper on sparse fields (the target scenario) and in caves, and it gives shorter routes round concave rocks. Weighted A* is cheaper in dense fields, especially drifting ones, and its cost is steadier. A mix by local density (gap graph in open space, A* inside dense clusters) would take the better side of each. What's left for the gap graph is a compiled rewrite of its geometry, and for A* a fix for shut-in pockets larger than 128 cells.
+
+## Traffic for weighted A*, and how well the gap graph reuses routes (2026-12-21)
+
+Stan's questions: the gap graph spreads crowds over gaps (traffic bookings), so shouldn't A* do it too? And are gap-graph routes reused well, since in the same-map picture 9 followers on the lane map cost 73 ms?
+
+**A\* traffic** (`WeightedAStarPlanner.traffic`, off by default). A grid has no gaps, so narrow passages are found on the plan grid (`pinch_map`): a free cell whose free run across it (row, column or diagonal, the shortest) is under 3.6 units is in a pinch, and pinch cells are grouped into 2×2-unit squares that are booked like gaps, with the same queue model (`gap_delay`, lanes from the width). The search pays the wait in a booked square, a ship doesn't join a fleet route with a queue ahead, and only routes that met no queue are shared. Full matrix, off → on (3 seeds each, one batch):
+
+| | change with traffic on |
+|---|---|
+| planning per frame | 1.5-4.7x higher everywhere (pinch map ~3 ms per grid change, bigger searches, fewer shared routes) |
+| arrivals | the same within noise (dense belt, 4 groups, still: 98 → 95) |
+| trips | 13% shorter on the still dense belt with 4 groups, 20% on the lane map with 1 group; elsewhere within ±5% |
+| rock hits | fewer on the dense belt (21 → 13), otherwise the same |
+
+Kept off: it shortens trips only in crowded still belts, doesn't get more ships home, and costs 1.5-4.7x planning.
+
+**Gap-graph reuse.** In the running sim (40 ships, 4 groups), 50-75% of plans join a highway, about half of them without expanding any gap. Full searches are mostly the first ship to a goal, ships far from any highway, and plans after a drift rebuild. The 73 ms in the picture came from 10 ships planned in the same instant: each follower booked behind the others, so the highway had a queue and the search looked for another way round (the crowd spreading working as designed), and ships out of view of the highway proved first that no shorter way existed (70-120 gaps). A short search pulled onto a nearby queue-free highway cut those followers to 18 ms, but made no difference in the running sim (±10%, within noise), so it was not kept.
