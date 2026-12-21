@@ -1,0 +1,95 @@
+# 10. Every setting in one table
+
+Values are the recommended ones (the lab's defaults, or the benchmark setting where the lab default differs). Lengths in world units (ship radius 0.35, max speed 6), times in seconds. "Where" names the Python file and the section of this spec.
+
+## World, belief, vision
+
+| Setting | Value | Where |
+|---|---|---|
+| Ship radius | 0.35 | `physics/bodies.py`; file 1 |
+| Frame | 1/30 s | file 5 |
+| `SURPRISE` (off-track distance that counts as news) | 0.3 | `core/belief.py`; 1.2 |
+| `DRIFT_BUMP` (drift since last bump that counts as news) | 1.5 | 1.2 |
+| `GHOST_GROWTH` / `GHOST_MAX_GROWTH` | 0.1 per s / 2.0 | 1.2 |
+| Vision cone radius / half-angle | 10 / 40° | 1.3 |
+| `VISION_EVERY_S` | 0.1 | `sim/simulation.py`; 1.3 |
+| `SAMPLE_SPACING` / `SAMPLE_LIFT` / seen reach | 0.5 / 0.02 / 0.05 | `sim/visibility.py`; 1.3 |
+
+## Planner switch
+
+| Setting | Value | Where |
+|---|---|---|
+| `DENSITY_R` (radius counted round each sample) | 5.0 | `planners/hybrid.py`; file 2 |
+| `DENSITY_STEP` (sample spacing) | 2.0 | file 2 |
+| `DENSE` (rocks per 100 square units) | 8.0 | file 2 |
+| `ROUTE_CHECK` (also judge the gap route) | on | file 2 |
+| `DENSE_MEMORY_S` / `DENSE_CELL` | 10.0 / 8.0 | file 2 |
+
+## Weighted A*
+
+| Setting | Value | Where |
+|---|---|---|
+| Grid resolution | 0.5 | `core/plan_grid.py`; 3.1 |
+| Weight `w` | 1.0 (benchmarks); up to 3 trades length for speed | 3.2 |
+| Straight-line / end margin | 1.5 cells | 3.2 |
+| `POCKET_PROBE` | 128 cells | `planners/best_first.py`; 3.2 |
+| `LOS_EVERY` | 32 (plus at 1, 8, 16, ...) | 3.2 |
+| `ROUTES_PER_GOAL` | 48 | 3.3 |
+| Fleet route `REACH` (repair zone) | 2 cells | 3.3 |
+| Traffic | off | 3.4 |
+
+## Gap graph
+
+| Setting | Value | Where |
+|---|---|---|
+| `MARGIN` | 0.03 | `planners/gap_graph.py`; 4.1 |
+| `COMFORT` / `SQUEEZE` | 0.24 / 4.0 | 4.1, 4.4 |
+| `BORDER_STEP` | 8.0 | 4.3 |
+| `REBUILD_S` | 1.0 | 4.5 |
+| `LOCAL_UPDATES` / `LOCAL_MAX` | on / 12 | 4.5 |
+| `CRUISE` | 6.0 | 4.8 |
+| `LANE` / `HEADWAY` | 1.2 / 0.2 | 4.8 |
+| `TRAFFIC_WINDOW` | 4.0 | 4.8 |
+| `CROWD_EXP` | 48 | 4.6 |
+| `JOIN_SLACK` | 0.1 | 4.6 |
+| Horizon (straight-line range) | infinite | 4.6 |
+| Traffic | on | 4.8 |
+| `POCKET_MIN_AREA` / `SLIVER` | 0.05 / 0.8 | 4.2, 4.10 |
+| Goal key rounding | 0.5 | 4.6 |
+| Goal fields kept across rebuilds | 32 | 4.7 |
+
+## Orders and replanning
+
+| Setting | Value | Where |
+|---|---|---|
+| `PLAN_BUDGET_MS` | 8.0 per frame | `sim/simulation.py`; 5.3 |
+| `SHARE_R` | 4.0 | 5.3 |
+| `check_every_s` | 1.0 (staggered) | 5.4 |
+| `RETRY_S` | 0.5 | 5.5 |
+| `STUCK_S` (and stuck speed) | 1.0 (under 0.3 units/s while wishing > 1) | 5.5 |
+| `ARRIVE_EPS` | 0.5 | 5.6 |
+| `QUEUE_REACH` | 4.0 | 5.6 |
+| `PARK_SLACK` | 15.0 | 5.6 |
+
+## Steering and avoidance
+
+| Setting | Value | Where |
+|---|---|---|
+| `EDGE_MARGIN` / `SPREAD` / `AIM_ROOM` | 0.15 / 2.5 / 0.15 | `sim/portal.py`; 6.1 |
+| `WAYPOINT_EPS` | 0.2 (kinematic) | 6.2 |
+| `SIGHT_EVERY_S` / `SIGHT_RANGE` / `SIGHT_MARGIN` | 0.2 / 20 / 0.15 | 6.2 |
+| Approach-speed braking margin | 0.8 of braking acceleration | `physics/chassis.py`; 6.3 |
+| `tight_speed` / `tight_reach` | 1.0 / 1.5 | `sim/avoid.py`; 6.5 |
+| Avoidance | rollout | 6.6 |
+| `avoid_hz` | 10 (staggered) | 6.6 |
+| `rollout_dirs` / angles | 9 / 0, ±0.35, ±0.8, ±1.4, ±2.2 rad | 6.6 |
+| `ROLLOUT_SPEEDS` | 1.0, 0.5 | 6.6 |
+| `ROLLOUT_S` / `ROLLOUT_DT` | 1.5 / 0.1 | 6.6 |
+| Rollout `MARGIN` | 0.4 | 6.6 |
+| Neighbour range | 8.0 | 6.6 |
+| Score weights | progress 1, stray 0.15, crowd 1.5, collide 4 + 6 x earliness, change 0.1 | 6.6 |
+| `STALL_S` / `LATE_HIT_SLACK` | 1.0 / 0.4 | 6.6 |
+
+## Chassis
+
+See file 7, table 7.1.
