@@ -486,3 +486,33 @@ Stan asked for the speedups suggested above. Measured on 40 ships, 4 groups, wit
 - **Rebuilding the graph every 1.0 s instead of 0.5 s while rocks drift** (`REBUILD_S`): 4-13% less planning plus route checks, with the same arrivals and no more rock hits (asteroids 3.90 → 3.39 s, belt 13.09 → 11.76 s, belt with spam-clicking 33.76 → 32.25 s, 3 seeds × 60 s). Kept.
 
 A gap step is a stack of small shapely calls from Python (clear view, gap measuring, crossing, traffic), so large gains would need a compiled rewrite with our own convex-rock geometry.
+
+## Final comparison: weighted A* vs gap graph (2026-12-21)
+
+Stan asked where the two methods stand, whether one is simply better, and for a final set of experiments with pictures of both on the same map. Code as of PR 40: shut-in goal check for A* (PR 37), no needless gap-route replans (PR 39), gap graph rebuilt every 1.0 s under drift (PR 40). Both planners ran in one batch on the same machine, so their timings compare fairly.
+
+**Same map, same ships, same goal** (`python -m swarmpathfinding.bench.planner_same_map`). Shading shows what the first ship's search looked at: grid cells for A*, gaps for the gap graph. The thick line is its route, and thin lines are 9 more ships sent to the same goal.
+
+![both planners on the same maps](img/planners-same-map.png)
+
+- The gap graph looks at 10-140 gaps where A* looks at 400-2,600 cells, but one gap step costs as much as 20-30 cells (shapely geometry from Python). So a single plan costs about the same either way: 7-18 ms for the first ship on these maps, less for ships that follow.
+- Routes are equally short on open maps. In bays and caves the gap graph's routes are 5-8% shorter on this map, because it works on exact geometry while A* hugs cell corners.
+- Followers are cheap for both: A* joins the fleet route and the gap graph joins the highway. In the dense field, followers of the gap graph spread over other gaps to avoid queues (traffic bookings), so they cost more than A*'s followers there.
+
+**The matrix** (40 omni ships, fog, cone vision 10, rollout avoidance with slowing near rocks, 75 s, seeds 1-3):
+
+![planner comparison](img/planner-comparison.png)
+
+| | gap graph cheaper or equal | weighted A* cheaper |
+|---|---|---|
+| sparse asteroids | still 1 and 4 groups (equal, 1.5x); drifting 1 and 4 groups (3x, 1.5x) | none |
+| dense belt | still 1 group (1.7x), 4 groups (equal) | drifting: 1.2x (1 group), 2.2x (4 groups) |
+| belt + lane + concave | drifting 1 group (equal) | still 1.4x and 1.7x; drifting 4 groups 1.8x |
+| caves | 1 group, still and drifting (equal, 1.2x) | 4 groups 1.2-1.5x |
+
+- Every number is small: at most 2.3 ms of planning per frame at 40 ships, against a 33 ms frame. Neither planner is the bottleneck. Vision and avoidance cost more.
+- **Arrivals are equal** within noise everywhere. The one gap is the dense belt with 4 groups and still rocks (90 vs 98 of 120), where crowds crossing head-on stall, which is a steering problem.
+- **Trips**: the gap graph is 12-20% shorter in caves and 8-10% shorter on still belts. A* is 8-13% shorter on drifting dense fields, where the gap graph's rebuilds lag the drift.
+- **Worst frames**: the gap graph's worst 5% is higher under drift in dense fields (up to 12.8 vs 5.0 ms), from rebuilds.
+
+**Verdict.** Neither method is simply better. The gap graph is cheaper on sparse fields (the target scenario) and in caves, and it gives shorter routes round concave rocks. Weighted A* is cheaper in dense fields, especially drifting ones, and its cost is steadier. A mix by local density (gap graph in open space, A* inside dense clusters) would take the better side of each. What's left for the gap graph is a compiled rewrite of its geometry, and for A* a fix for shut-in pockets larger than 128 cells.
