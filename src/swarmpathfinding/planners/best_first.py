@@ -161,9 +161,21 @@ class GridBestFirst(BasePathfinder):
                 g_cell, goal = near, grid.center(near)
                 gkey = (round(goal.x, 2), round(goal.y, 2))
                 extra["fleet"] = (routes, gkey)
-            elif _pocket(blocked, s_cell, POCKET_PROBE) is not None and pocket is None:
-                extra["shut_in"] = True  # the ship itself is boxed in: no way out to search for
-                return PathResult(path=(start,), success=False, runtime_ms=_ms(t0), extra=extra)
+            elif pocket is None and (spocket := _pocket(blocked, s_cell, POCKET_PROBE)) is not None:
+                near = _nearest_outside(blocked, s_cell, spocket) if len(spocket) <= ESCAPE_CELLS else None
+                if near is None:
+                    extra["shut_in"] = True  # the ship itself is boxed in: no way out to search for
+                    return PathResult(path=(start,), success=False, runtime_ms=_ms(t0), extra=extra)
+                # Only a few cells: the ship stands inside a grown margin (pressed
+                # against a rock, or in a jam marked round it). Step out to the
+                # nearest open cell first, then plan from there.
+                out = self.plan(belief, [grid.center(near)], goal, budget)
+                if out.success:
+                    out.path = (start, *out.path)
+                    out.cost += start.dist(grid.center(near))
+                    out.extra["escaped"] = grid.center(near)
+                out.runtime_ms = _ms(t0)
+                return out
             index = routes.index(gkey)
             width = grid.width
             tr = self._traffic_setup(belief, grid, budget) if self.traffic else None
@@ -245,6 +257,7 @@ class GridBestFirst(BasePathfinder):
 
 
 POCKET_PROBE = 128  # cells: an open region smaller than this round the goal or start counts as shut in
+ESCAPE_CELLS = 4  # a start pocket this small is a ship inside a grown margin: it steps out instead of failing
 
 
 def _pocket(blocked: np.ndarray, cell: Cell, limit: int) -> set | None:

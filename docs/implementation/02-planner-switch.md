@@ -63,4 +63,6 @@ What it says:
 
 ## 2.4 If you only build one planner
 
+**With jams on (file 5, 5.7; measured after this table), weighted A* is the best single planner on both counts:** 1911 of 1920 ships home (gap graph 1894, hybrid 1902) and the least planning (17.6 s over the batch; gap graph 23.0, hybrid 17.8). The table above is without jams. Full jam results: docs/08, section "Jams".
+
 Build weighted A* with fleet routes (file 3): summed over every scenario it is the cheapest single planner, it is simpler, and it handles any rock shape. Add the gap graph (file 4) when the game needs exact gap widths for crowd spreading, shorter routes in caves, or cheaper planning in large sparse fields, and then switch between them with this rule.

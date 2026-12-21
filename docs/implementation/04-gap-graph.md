@@ -51,6 +51,8 @@ face    = triangle; face_gaps[f] = its 3 gaps; gap.faces = its 1 or 2 triangles
 
 Then hook in the pockets: every pocket triangle is a face too. An edge two pocket triangles share is a `POCKET` gap; an edge lying on the hull is a `MOUTH` gap, which also belongs to the Delaunay triangles just outside it (found by probing 0.05 outwards at 20%, 50%, 80% along the edge). An edge against the rock itself is a wall (no gap). Pocket gap keys are `(rock id, "pocket k: edge n")`. A mouth's outward normal is stored (for steering). Pocket gap width = `min(edge length, 2 * distance from edge midpoint to the grown rock)`.
 
+**Jams** (file 5, 5.7): a gap with a jam at one end that is narrower than `JAM_SHUT = 1.5` is closed outright (no squeezing past a jam), however much room the squeeze rule would give it.
+
 **`locate(point)`**: the face holding the point; a pocket triangle wins over the Delaunay triangle that covers the same hull.
 
 ## 4.4 Measuring a gap (lazily, when a search first reaches it)
@@ -131,6 +133,7 @@ traffic: gap key -> { ship id -> time it is due through the gap }
 ## 4.9 Concave rocks
 
 Handled by the pocket meshes (4.2, 4.3); search, highways, traffic and steering need nothing special, except:
+- Jams (file 5, 5.7) never join a concave cluster, even when they overlap a rock's hull: they are small temporary convex rocks. (Letting them join re-meshed the pocket on every rebuild and made gap plans 2-3x dearer on the lane map.)
 - `crossable` is always true in pockets.
 - A carried highway stops at pocket and mouth gaps (`side_face` is undefined for them).
 - Steering needs a point on the far side of pocket and mouth gaps (4.10), because round a bay's corner the next gap can lie on the near side of the mouth's line.

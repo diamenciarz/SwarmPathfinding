@@ -68,6 +68,7 @@ With the planner switch (file 2), each route is checked by the rule of the plann
 - **Plan failed**: no waypoints; `retry_at = now + RETRY_S (0.5)`.
 - **Stuck**: a ship whose route wants it to move (wished speed > 1) but which moves at under 0.3 units/s for `STUCK_S = 1.0` s replans from where it is (and a car backs up for `reverse_s`, file 7). Measured on the route's wish *before* avoidance, because avoidance holding a ship still in front of a rock is exactly the case to catch.
 - **Truncated route used up**: a gap route that stopped at a horizon replans when its last portal is passed (the horizon is infinite by default, so this does not happen in the recommended settings).
+- **Jam**: the ship was part of a jam (5.7), or a jam appeared or expired on its route.
 - **No route and inertial chassis**: while waiting for a retry, drift towards the goal at half speed.
 
 ## 5.6 Arrival and parking
@@ -75,7 +76,28 @@ With the planner switch (file 2), each route is checked by the rule of the plann
 - A ship arrives when within `ARRIVE_EPS` of its goal, or when its body covers the goal point, or (crowds) when it touches a ship already parked at the same goal and has at most `QUEUE_REACH = 4.0` of route left (the usual RTS "bump an arrived unit" rule; in a tunnel the queue bends round corners).
 - A parked ship stays parked when the map changes, unless pushed more than `PARK_SLACK` farther away.
 
-## 5.7 Engine notes
+## 5.7 Jams (stuck passes are marked blocked for a few seconds)
+
+Stan's rule for the game: a ship must never stay stuck; detours and extra planning are fine. Two cases kept ships stuck for the rest of a run in the lab: two groups meeting head-on in a one-lane pass (each waits for the other forever), and a lone ship pressed against a spot its route says is open (a pass narrower than the planner thinks, often near the map edge). Both are fixed the same way: put a small temporary rock, a **jam**, into the fleet's memory, so every planner routes round it, then drop it again.
+
+`held` = ships not arrived whose still time (the stuck timer of 5.5: wished speed > 1, moving under 0.3 units/s) is at least `JAM_STILL_S = 1.0`. Every `JAM_CHECK_S = 0.25` s:
+
+1. **Expire**: forget every jam older than `JAM_S = 5.0` s (generation + 1, so routes are checked again and ships may take the pass once more).
+2. **Lone ship**: a held ship with still time >= `JAM_ALONE_S = 3.0` and a wish direction `u` (route velocity before avoidance) marks a jam at `pos + u * JAM_AHEAD (0.8)`, unless a jam or a recently lifted spot is within 1.0 of that point, or another ship is in front of it within `2 * radius + 0.3` of that point (then it is a queue or a head-on meeting, not a rock).
+3. **Head-on pair**: two held ships `a`, `b` within `2 * radius + JAM_TOUCH (2.0)` (avoidance stops them short of touching), wish directions `ua`, `ub` with `ua . ub <= -0.3`, and each has the other in front (`(b - a) . ua > 0`, `(b - a) . ub < 0`): mark a jam at their midpoint, unless a jam or lifted spot is within 2.0.
+
+Marking a jam: a regular octagon of radius `JAM_R = 0.6` stored as an `ObstacleRecord` with id `"jam:<n>"`, velocity 0 (generation + 1). The ships involved get their still time reset and are queued to plan. Everyone else's route through the spot is caught by the normal route check (5.4).
+
+A jam is a rock **for planning only**:
+- Vision never sees it and never forgets it (it has no real rock behind it): skip ids with the jam prefix in sight checks and ghost forgetting.
+- Avoidance ignores it (a ship already in the pass must be free to back out or squeeze by).
+- The gap graph never merges it into a concave cluster (4.9), and closes any gap at a jam narrower than `JAM_SHUT = 1.5` (4.3).
+
+**If a plan fails while jams exist** (the jam closed the only way, e.g. into a bay), lift all jams at once, remember their spots as "no new jam here" for `JAM_S`, and plan that ship again at once. So a jam can delay a ship but never shut it out.
+
+Measured on the matrix (file 2): see docs/08 "Jams". The head-on case appears only where two groups' routes cross a one-lane pass in opposite directions (the lane map with 4 groups); there it turned a permanent deadlock of 20 ships into a few seconds' detour.
+
+## 5.8 Engine notes
 
 - Keep the queue and budget in the game's main loop (C#). Planning itself (A*, gap search) can run on a worker thread per frame if the belief caches are read-only during the step; the lab does everything on one thread.
 - Stagger everything that is per-ship and periodic (route checks, avoidance, sight checks) by `frac(id * 0.618034)` so the cost spreads over frames.

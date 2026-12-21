@@ -613,3 +613,53 @@ Stan asked for any obvious improvements before the implementation docs. The matr
 Summed over all 48 runs of this batch: weighted A* 18.5 s of planning, gap graph 25.1 s, hybrid 19.8 s; arrivals 1868 / 1868 / 1866. In the sparse fields (the target) the hybrid costs 25-65% less than A*; in caves the three cost the same and the gap graph's trips are 7-20% shorter.
 
 **Implementation spec for the rewrite:** [implementation/README.md](implementation/README.md). It describes the whole stack (belief and vision, both planners, the switch, orders and replanning, steering, avoidance, chassis), every setting, a Godot (C# + C++) layout, and the tests and numbers a port should reproduce.
+
+## Jams: marking stuck passes as blocked for a few seconds (2026-12-21)
+
+Stan's ask: detect head-on blockages in narrow passes and make ships treat the pass as blocked for a few seconds, so they plan round it. His rule for the game: units must never get stuck; extra planning and detours are fine.
+
+**What was stuck.** In the PR 46 matrix 52 of 1920 ships never arrived. Most of them were in two scenarios: the lane map with 4 groups and drifting rocks (two groups meet head-on in a one-lane pass under the S rock and wait for each other until the run ends), and the still dense belt with 4 groups (crowds wedged in narrow belt gaps). A few more were lone ships pressed against a spot their route said was open, often a route hugging the map edge.
+
+**What was built** (spec in implementation/05, 5.7):
+- Every 0.25 s, ships held still for 1 s while their route wants them to move are checked. Two such ships close together, wanting opposite ways, each with the other in front: a **jam** at their midpoint. One ship held 3 s with no ship in front of it: a jam 0.8 ahead of it.
+- A jam is a 0.6-radius octagon added to the fleet memory as a rock with id `jam:<n>`, for **planning only** (vision, forgetting and avoidance ignore it). It bumps the map generation, so the ships involved replan at once and every other route through the spot is caught by the normal route check. It expires after 5 s.
+- Gap graph: a gap at a jam narrower than 1.5 is closed (no squeezing past it), and jams never join concave clusters (that re-meshed the S rock's pockets on every rebuild and made gap plans 2-3x dearer).
+- If a plan fails while jams exist (a jam closed the only way, e.g. into a bay), all jams are lifted and the ship plans again; lifted spots are not marked again for 5 s. So a jam can delay a ship but never shut it out.
+- Weighted A*: the plan grid now blocks the cells within the ship radius of the map edge (routes no longer hug the edge where avoidance cannot follow), and a ship sitting inside a tiny blocked pocket (at most 4 cells, e.g. inside a jam or a rock's grown margin) plans from the nearest open cell instead of failing.
+
+Tried and dropped: pulling the gap graph's border-gap ends in by the ship radius (the same edge fix for gaps). It made one test's route 9% longer than the shortest and got fewer ships home (1886 vs 1894 with jams).
+
+**Results** (planner matrix: 4 maps x 1/4 groups x still/drifting x seeds 1-3, 40 omni ships, fog, 75 s; arrivals summed over 3 seeds, 120 max; "jams off" includes the A* edge fixes):
+
+| map | groups | rocks | arrived, jams off: A* / gap / hybrid | arrived, jams on: A* / gap / hybrid | jams marked (3 seeds) A* / gap / hybrid |
+|---|---|---|---|---|---|
+| sparse asteroids | 1 | still | 119 / 120 / 120 | 118 / 120 / 120 | 1 / 0 / 0 |
+| sparse asteroids | 1 | drifting | 120 / 120 / 120 | 120 / 120 / 120 | 0 / 0 / 0 |
+| sparse asteroids | 4 | still | 120 / 117 / 117 | 120 / 119 / 119 | 0 / 0 / 0 |
+| sparse asteroids | 4 | drifting | 117 / 119 / 119 | 120 / 120 / 120 | 1 / 2 / 2 |
+| dense belt | 1 | still | 120 / 120 / 120 | 120 / 120 / 120 | 1 / 0 / 0 |
+| dense belt | 1 | drifting | 120 / 120 / 120 | 120 / 120 / 120 | 0 / 0 / 0 |
+| dense belt | 4 | still | 97 / 97 / 92 | 116 / 106 / 117 | 13 / 34 / 21 |
+| dense belt | 4 | drifting | 120 / 119 / 120 | 120 / 119 / 120 | 0 / 3 / 0 |
+| belt + lane + concave | 1 | still | 117 / 116 / 117 | 120 / 118 / 120 | 5 / 3 / 5 |
+| belt + lane + concave | 1 | drifting | 120 / 120 / 120 | 120 / 120 / 120 | 0 / 0 / 0 |
+| belt + lane + concave | 4 | still | 117 / 117 / 118 | 118 / 119 / 119 | 2 / 0 / 5 |
+| belt + lane + concave | 4 | drifting | 100 / 103 / 100 | 119 / 114 / 108 | 7 / 21 / 22 |
+| caves | 1 | still | 119 / 120 / 120 | 120 / 120 / 120 | 2 / 0 / 0 |
+| caves | 1 | drifting | 120 / 120 / 120 | 120 / 120 / 120 | 2 / 0 / 0 |
+| caves | 4 | still | 120 / 117 / 117 | 120 / 119 / 119 | 0 / 1 / 1 |
+| caves | 4 | drifting | 120 / 120 / 120 | 120 / 120 / 120 | 0 / 0 / 0 |
+
+Totals over the 48 runs per planner:
+
+| planner | arrived (of 1920), jams off -> on | planning s, jams off -> on | plans, off -> on | mean trip s, off -> on |
+|---|---|---|---|---|
+| weighted A* | 1866 -> **1911** | 18.4 -> 17.6 | 14331 -> 12888 | 22.2 -> 22.4 |
+| gap graph | 1865 -> 1894 | 25.3 -> 23.0 | 12877 -> 11763 | 21.7 -> 22.2 |
+| hybrid | 1860 -> 1902 | 19.0 -> 17.8 | 12994 -> 11778 | 21.7 -> 22.0 |
+
+- Jams **cost nothing**: planning went down for every planner (stuck ships no longer replan every second for the rest of the run), trips are the same.
+- Weighted A* with jams loses 9 ships of 1920, down from 54. The lane deadlock is gone (100 -> 119) and the crowded still belt went 97 -> 116. Jams are rare: 34 in 48 runs, almost all in the two crowded scenarios.
+- The gap graph and hybrid gain too, but less on the lane map (114 and 108). The gap graph still finds a way past a jam more often (it sees narrow passes A*'s inflated grid treats as shut), so ships re-enter the pass. Raising `JAM_SHUT` or growing jams for the gap graph is the next thing to try if the gap graph is used in crowded lanes.
+
+**Recommendation update for the rewrite:** jams on, for every planner. With jams, weighted A* is now the best on both counts that matter to Stan: fewest stuck ships (1911 of 1920) and cheapest planning (17.6 s over the batch, gap graph 23.0, hybrid 17.8). The density switch (hybrid) is no longer needed for cost; keep the gap graph only where its 10-20% shorter cave routes matter.

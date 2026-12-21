@@ -11,6 +11,7 @@ Python reference: `core/plan_grid.py`, `planners/best_first.py` (`GridBestFirst.
 - Built incrementally: keep per rock the stamp (bounding box + mask of covered cells) and a per-cell `int16` count of covering rocks. On a new generation, only rocks whose record changed are un-stamped and re-stamped. `blocked = count > 0`.
 - Cached on the belief per generation. The simulation's route check also reads it (file 5).
 - Unknown space is free.
+- **Map border**: the cells within the ship radius of the map edge are blocked (`ceil(radius / resolution - 0.5)` rows/columns, 1 at 0.5 resolution). Without it, routes hugged the edge where avoidance (which treats the edge as a wall) could not follow, and ships stalled there.
 
 Helper used everywhere: `segment_blocked(a, b, ignore_a, ignore_b)` samples the segment every half cell and reports whether any sample cell is blocked, skipping samples within `ignore_a` of `a` and `ignore_b` of `b` (so a ship hugging a rock inside its grown margin does not count as blocked). Outside the grid counts as blocked.
 
@@ -22,7 +23,7 @@ Input: belief, ship position `start`, goal, weight `w` (heuristic weight; the te
 2. **Straight line first.** `end = 1.5 * cell_size`. If `!segment_blocked(start, goal, end, end)`: return the path `[start, goal]` with no search.
 3. **Shut-in check** (stops a failing search from flooding the whole map). `pocket(cell, 128)`: 4-connected flood of open cells from `cell`, giving up (= "open to the map") after `POCKET_PROBE = 128` cells; skipped at once when no blocked cell is within 2 cells.
    - If the goal is in a pocket that does not hold the start: re-target to the nearest open cell outside it that is itself open to the map (check the nearest `4 * 128` open cells by distance). A later replan reaches the real goal once the drifting rock has moved on. No such cell: fail.
-   - Else if the start is in a pocket (and the goal is not): fail at once (the ship is boxed in; steering and the stuck rule deal with it).
+   - Else if the start is in a pocket (and the goal is not): if the pocket is tiny (at most `ESCAPE_CELLS = 4` cells, i.e. the ship sits inside a rock's grown margin or a jam), plan from the centre of the nearest open cell outside it and prepend the start (an escape step). Otherwise fail at once (the ship is boxed in; steering and the stuck rule deal with it).
 4. **Search.** 8-connected best-first, `f = g + w * h`, octile `h` (`max(dx,dy) + (sqrt2 - 1) * min(dx,dy)`), no corner cutting (a diagonal step needs both side cells open), closed cells never reopened, ties to larger `g` then insertion order. Costs are in cells (1 and sqrt 2).
 5. **Early stops** (asked for every expanded cell `c`, expansion count `n`):
    - **Fleet route join**: if `c` is a cell of a fleet route stored for this goal (3.3), stop; the path is the search path to `c` followed by the rest of that route. If that route cell is on the route's straight tail, it only counts if `c` still has a clear line to the goal.

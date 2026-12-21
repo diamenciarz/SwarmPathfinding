@@ -47,7 +47,7 @@ import numpy as np
 import shapely
 from shapely.geometry import LineString, MultiPoint, Point
 
-from swarmpathfinding.core.belief import BeliefMap, planning_polygon
+from swarmpathfinding.core.belief import BeliefMap, is_jam, planning_polygon
 from swarmpathfinding.core.capabilities import adapted, cannot, designed
 from swarmpathfinding.core.convex import is_convex
 from swarmpathfinding.core.geom import Vec2
@@ -58,6 +58,7 @@ from swarmpathfinding.sim.portal import _threads
 
 MARGIN = 0.03  # rocks are grown by the ship radius + this: any gap wider is open
 COMFORT = 0.24  # gaps with less free width than this are tight: open, but cost extra
+JAM_SHUT = 1.5  # a gap at a jam (sim marks a stuck pass) narrower than this is shut: ships plan round it
 SQUEEZE = 4.0  # extra cost (distance units) of a gap with no room to spare, less for roomier ones
 BORDER_STEP = 8.0  # spacing of the border sites
 REBUILD_S = 1.0  # drifting rocks: rebuild the graph at least this often (0.5 cost 4-13% more planning for the same arrivals)
@@ -175,7 +176,7 @@ def _rock_shapes(belief: BeliefMap, radius: float, now: float):
     return ids, shapes, vels, sigs, solids, pockets
 
 
-def _cluster_concave(shapes: list, solids: list, pockets: list) -> set[int]:
+def _cluster_concave(shapes: list, solids: list, pockets: list, loose: set[int] = frozenset()) -> set[int]:
     """Rocks that overlap a concave rock's hull (a pebble in its bay, or the
     other half of an asteroid cut by a tunnel) form one cluster with it: every
     member's shape becomes the hull of all their rocks, and the cluster's
@@ -198,7 +199,7 @@ def _cluster_concave(shapes: list, solids: list, pockets: list) -> set[int]:
     for i in concave:
         for j in tree.query(shapes[i], predicate="intersects"):
             j = int(j)
-            if j != i and shapes[j].intersection(shapes[i]).area > 1e-6:
+            if j != i and j not in loose and shapes[j].intersection(shapes[i]).area > 1e-6:
                 parent[root(j)] = root(i)
     groups: dict[int, list[int]] = {}
     for i in range(len(shapes)):
@@ -281,7 +282,10 @@ class GapGraph:
         self.solids = solids  # the grown rocks themselves (shapes are hulls for concave rocks)
         self.sig = dict(zip(ids, sigs))  # rock id -> (record signature, uncertainty bucket)
         self.n_rocks = len(shapes)
-        clustered = _cluster_concave(shapes, solids, pockets)
+        # Jams (temporary blocked spots, sim/simulation.py) never join a concave
+        # rock's cluster: that would re-mesh its pockets on every rebuild. A jam
+        # in a bay still closes the pocket gaps it lies across (third-rock check).
+        clustered = _cluster_concave(shapes, solids, pockets, {k for k, rid in enumerate(ids) if is_jam(rid)})
         sites = [tuple(c) for c in shapely.get_coordinates(shapely.centroid(shapes))] if shapes else []
         for i in clustered:  # members share one hull: give each its own site, inside its rock
             sites[i] = tuple(shapely.get_coordinates(solids[i].representative_point())[0])
@@ -767,6 +771,9 @@ class GapGraph:
         width = piece.length
         if rock_a and rock_b:
             width = min(width, float(self.shapes[a].distance(self.shapes[b])))
+        if width < JAM_SHUT and (is_jam(self.ids[a]) or is_jam(self.ids[b])):
+            gap.p = gap.q = None  # a jam shuts the narrow pass it sits in (no squeezing past it)
+            return gap
         gap.width = width
         return gap
 

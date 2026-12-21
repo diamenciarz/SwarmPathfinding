@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from swarmpathfinding.core.belief import GHOST_GROWTH, GHOST_MAX_GROWTH
+from swarmpathfinding.core.belief import GHOST_GROWTH, GHOST_MAX_GROWTH, is_jam
 from swarmpathfinding.core.convex import convex_pieces, is_convex
 from swarmpathfinding.sim.orca import EPS, PERTURB, Line, _lp2, _lp3, orca_lines
 
@@ -314,7 +314,7 @@ class _RockTable:
 
     @classmethod
     def of(cls, belief) -> _RockTable:
-        recs = list(belief.obstacles.values())
+        recs = [r for r in belief.obstacles.values() if not is_jam(r.id)]  # jams are for planners only
         hit = belief.derived.get("avoid_table")
         if hit is not None and len(hit.recs) == len(recs) and all(a is b for a, b in zip(hit.recs, recs)):
             return hit
