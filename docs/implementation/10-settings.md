@@ -78,6 +78,10 @@ Values are the recommended ones (the lab's defaults, or the benchmark setting wh
 | `JAM_R` | 0.6 (octagon radius) | 5.7 |
 | `JAM_S` | 5.0 (jam lifetime; also how long a lifted spot stays unmarked) | 5.7 |
 | `JAM_CHECK_S` | 0.25 | 5.7 |
+| `unstick` | on | 5.8 |
+| `CREEP_R` / `CREEP_S` / `CREEP_SPEED` | 1.5 / 3.0 s / 1.2 | 5.8 |
+| `JAM_CREEP_S` | 8.0 s | 5.8 |
+| `MILL_R` / `MILL_S` | 4.0 / 12.0 s | 5.8 |
 
 ## Steering and avoidance
 

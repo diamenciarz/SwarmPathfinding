@@ -32,10 +32,10 @@ def test_traffic_books_pinches_and_ships_still_arrive():
                         avoidance="rollout", chassis="omni", groups=2, asteroid_speed=1.0, moving_frac=0.0, check_every_s=1.0)
         sim = Simulation(cfg)
         booked = 0
-        while sim.now < 30:
+        while sim.now < 60:
             sim.step(1 / 30, sync_plans=True)
             booked = max(booked, len(sim.scenario.belief.derived.get("cell_traffic", {})))
         assert booked > 0
-        assert len(sim.stats.arrived_at) >= 8
+        assert len(sim.stats.arrived_at) == 16  # every ship, not only the first few
     finally:
         bf.WeightedAStarPlanner.traffic = False

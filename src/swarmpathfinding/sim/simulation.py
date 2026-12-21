@@ -83,6 +83,20 @@ JAM_S = 5.0
 JAM_ALONE_S = 3.0
 JAM_AHEAD = 0.8  # ... centred this far ahead of the ship, along its wish
 JAM_CHECK_S = 0.25
+# A stuck ship is rarely perfectly still: it wobbles, or circles in front of a
+# pass it cannot enter, and every nudge resets a "held still" clock. So being
+# stuck is also judged by getting nowhere: a ship that wants to move but stays
+# within CREEP_R of one spot for CREEP_S creeps (wished speed at most
+# CREEP_SPEED, so its predicted paths fit the bend it is in) until it is out.
+CREEP_R = 1.5
+CREEP_S = 3.0
+CREEP_SPEED = 1.2
+# Still there after JAM_CREEP_S: the spot ahead of it becomes a jam. A ship
+# that stays within MILL_R for MILL_S (circling in a crowd) marks the next
+# point of its route, whoever is in the way.
+JAM_CREEP_S = 8.0
+MILL_R = 4.0
+MILL_S = 12.0
 VISION_EVERY_S = 0.1  # polygon worlds under fog: how often the swarm looks around  # how often an agent without a path tries again
 CHANGES = ("none", "slow_edit")
 
@@ -143,6 +157,9 @@ class SimConfig:
     # Head-on blockages and ships stuck on rocks mark a temporary blocked spot
     # (a jam) that planners route round (see JAM_*). Polygon worlds only.
     jams: bool = True
+    # Ships that get nowhere for a few seconds creep, and mark a jam if that
+    # does not free them (see CREEP_*, MILL_*).
+    unstick: bool = True
     # Cars may back up (three-point turns, and reverse candidates in rollouts).
     car_reverse: bool = True
     # How the fleet decides which rocks it sees under fog in polygon worlds
@@ -238,6 +255,8 @@ class Simulation:
         self.stuck_s: dict[int, float] = {}
         self.still_s: dict[int, float] = {}  # ship -> how long it has wanted to move but stood still
         self.wish: dict[int, tuple[float, float]] = {}  # ship -> its route's wished velocity (before avoidance)
+        self.anchor: dict[int, tuple[Vec2, float]] = {}  # ship -> (spot, since when) it has not got CREEP_R away from
+        self.mill: dict[int, tuple[Vec2, float]] = {}  # the same for MILL_R
         self.jams: dict[str, float] = {}  # jam id -> time it expires
         self.no_jam: list = []  # (spot, until): jams lifted because they closed the only way somewhere
         self.next_jam_check = 0.0
@@ -291,6 +310,8 @@ class Simulation:
         self.stuck_s = {}
         self.still_s = {}
         self.wish = {}
+        self.anchor = {}
+        self.mill = {}
         self.jams = {}
         self.no_jam = []
         self.next_jam_check = 0.0
@@ -771,6 +792,19 @@ class Simulation:
         self.stats.frame_plan_ms.append(self.stats.plan_ms - plan0)
         self.stats.frame_avoid_ms.append(self.avoid_ms - avoid0)
 
+    def _nowhere_s(self, clocks: dict, aid: int) -> float:
+        """How long ship `aid` has stayed around one spot (`anchor` or `mill`)."""
+        held = clocks.get(aid)
+        return 0.0 if held is None else self.now - held[1]
+
+    def _watch_progress(self, agent, wants: bool) -> None:
+        for clocks, r in ((self.anchor, CREEP_R), (self.mill, MILL_R)):
+            held = clocks.get(agent.id)
+            if not wants:
+                clocks.pop(agent.id, None)
+            elif held is None or agent.pos.dist(held[0]) > r:
+                clocks[agent.id] = (agent.pos, self.now)
+
     def _lift_jams(self) -> None:
         belief = self.scenario.belief
         for jid in list(self.jams):
@@ -792,9 +826,13 @@ class Simulation:
             return
         self.next_jam_check = self.now + JAM_CHECK_S
         held = [a for a in sc.agents if self.still_s.get(a.id, 0.0) >= JAM_STILL_S and not self.arrived(a)]
-        if not held:
+        creeping, milling = [], []
+        if self.config.unstick:
+            creeping = [a for a in sc.agents if self._nowhere_s(self.anchor, a.id) >= JAM_CREEP_S and not self.arrived(a)]
+            milling = [a for a in sc.agents if self._nowhere_s(self.mill, a.id) >= MILL_S and not self.arrived(a)]
+        if not held and not creeping and not milling:
             return
-        reach = 2 * held[0].radius + JAM_TOUCH
+        reach = 2 * sc.agents[0].radius + JAM_TOUCH
         self.no_jam = [(p, t) for p, t in self.no_jam if t > self.now]
         spots = [rec.position for jid, rec in belief.obstacles.items() if is_jam(jid)] + [p for p, _ in self.no_jam]
 
@@ -808,11 +846,22 @@ class Simulation:
             spots.append(mid)
             for s in ships:
                 self.still_s[s.id] = 0.0
+                self.anchor.pop(s.id, None)
+                self.mill.pop(s.id, None)
                 if s.id not in self.dirty:
                     self.dirty.append(s.id)
 
-        for a in held:
-            if self.still_s.get(a.id, 0.0) < JAM_ALONE_S:
+        for a in milling:
+            wps = self.waypoints.get(a.id)
+            if not wps:
+                continue
+            d = wps[0] - a.pos
+            spot = wps[0] if JAM_AHEAD <= d.length() <= MILL_R else a.pos + d.normalized() * JAM_AHEAD
+            if all(spot.dist(p) >= 1.0 for p in spots):
+                mark(spot, [a])
+        slow = {a.id for a in creeping}
+        for a in [*creeping, *(a for a in held if a.id not in slow)]:
+            if a.id not in slow and self.still_s.get(a.id, 0.0) < JAM_ALONE_S:
                 continue
             wa = Vec2(*self.wish.get(a.id, (0.0, 0.0)))
             if wa.length_sq() < 1e-6:
@@ -953,6 +1002,15 @@ class Simulation:
                     wps.pop(0)
                 elif self._touches_parked(agent, parked) and (len(wps) == 1 or _route_left(agent.pos, wps, QUEUE_REACH) <= QUEUE_REACH):
                     wps.clear()
+                elif self._nowhere_s(self.anchor, agent.id) >= CREEP_S and self._touches_parked(agent, parked):
+                    # The queue behind the parked ships can fill a dead-end
+                    # tunnel for longer than QUEUE_REACH: its tail can never
+                    # get nearer. One that has stopped getting anywhere counts
+                    # too, if the parked ships could fill the rest of its route.
+                    goal = self.goal_for(agent)
+                    room = QUEUE_REACH + 2 * agent.radius * sum(1 for o in parked if self.goal_for(o).dist_sq(goal) < 1e-6)
+                    if _route_left(agent.pos, wps, room) <= room:
+                        wps.clear()
             if not wps:
                 res = self.results.get(agent.id)
                 if physical and res is not None and not res.success:
@@ -975,6 +1033,9 @@ class Simulation:
             v = delta.normalized() * speed
             pref[k] = (v.x, v.y)
             has_target[k] = True
+        if self.config.unstick and physical and avoid and mode != "orca":
+            for k, agent in enumerate(agents):
+                self._watch_progress(agent, has_target[k])
         for k, agent in enumerate(agents):
             self.wish[agent.id] = (float(pref[k, 0]), float(pref[k, 1]))
         vel = pref
@@ -1064,6 +1125,11 @@ class Simulation:
             rev_ts = np.array([st.get("rev_t", 0.0) for st in states])
             prev = np.array([self.avoid_prev.get(a.id, (0.0, 0.0)) for a in agents])
             stalled = np.array([self.still_s.get(a.id, 0.0) >= av.STALL_S for a in agents])
+            creep = np.array([self._nowhere_s(self.anchor, a.id) >= CREEP_S for a in agents])
+            if creep.any():
+                speed = np.maximum(np.hypot(pref[:, 0], pref[:, 1]), 1e-9)
+                pref = np.where(creep[:, None], pref * np.minimum(1.0, CREEP_SPEED / speed)[:, None], pref)
+                stalled = stalled | creep
             vel, dbg = av.rollout_step(pos, cur, pref, active, heads, steers, radius, chassis, rocks, debug_agent=focus_k, previous=prev, due=due,
                                        dirs=int(self.config.rollout_dirs), horizon=float(self.config.rollout_s),
                                        gears=gears, rev_ts=rev_ts, stalled=stalled)
