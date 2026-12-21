@@ -258,4 +258,6 @@ def test_goal_fields_are_reused():
     sim = Simulation(cfg)
     sim.run(max_time=15.0)
     pl = sim.planner
-    assert pl.table_hits / max(1, pl.table_hits + pl.table_misses) > 0.3
+    # ships next to a ship that just planned take its route without planning (shared_plans)
+    reused = pl.table_hits + sim.stats.shared_plans
+    assert reused / max(1, pl.table_hits + pl.table_misses + sim.stats.shared_plans) > 0.3
