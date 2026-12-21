@@ -257,7 +257,7 @@ def _cave_rock() -> tuple[Polygon, tuple[float, float]]:
 def _tunnelled_giant() -> tuple[list[Polygon], tuple[float, float]]:
     """A 22 x 22 asteroid cut through by a zig-zag tunnel (3.6 wide: room for
     ships both ways, since other groups use it as a shortcut), as two
-    rocks (one body made of several polygons comes with the tunnel work)."""
+    rocks of one body."""
     from shapely.geometry import LineString
 
     rock = box(-11, -11, 11, 11)
@@ -296,7 +296,8 @@ def caves_field(
                 continue
             pt = translate(rotate(Point(ix, iy), angle, origin=(0, 0)), x, y)
             for j, m in enumerate(moved):
-                placed.append(PolygonObstacle(id=f"c{k}{'abc'[j] if len(moved) > 1 else ''}", polygon=as_valid_polygon(m) or m))
+                placed.append(PolygonObstacle(id=f"c{k}{'abc'[j] if len(moved) > 1 else ''}", polygon=as_valid_polygon(m) or m,
+                                              body=f"c{k}" if len(moved) > 1 else None))
             inside.append(Vec2(pt.x, pt.y))
             break
     # Convex asteroids around them, kept clear of the concave rocks' hulls (so

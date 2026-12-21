@@ -5,6 +5,7 @@ from typing import Iterable
 
 import numpy as np
 import pygame
+import shapely
 from shapely.geometry import Polygon
 
 from swarmpathfinding.core.belief import BLOCKED, UNKNOWN, BeliefMap, ObstacleRecord
@@ -28,9 +29,11 @@ from swarmpathfinding.viz.colors import (
     SEARCH,
     STALE,
     UNKNOWN_CELL,
+    UNSEEN_HATCH,
     VISION,
     VISION_EDGE,
     WALL,
+    WAY_IN,
     GROUP_COLORS,
     GHOST_HALO,
 )
@@ -157,6 +160,44 @@ def draw_visible_truth(surface: pygame.Surface, camera: Camera, world: Continuou
         for poly in getattr(part, "geoms", [part]):
             if poly.geom_type == "Polygon" and not poly.is_empty:
                 _fill_polygon(surface, camera, poly, WALL)
+
+
+def draw_unseen(surface: pygame.Surface, camera: Camera, sim, frontiers: bool = False) -> None:
+    """The insides of concave rocks nobody has looked at yet, hatched: the fleet
+    counts them as rock. With `frontiers`, dots where the unknown can be entered
+    and a line from every searching ship to the one it is flying to."""
+    from swarmpathfinding.core.tunnels import CELL
+
+    tunnels = sim.tunnels
+    for bid, mem in tunnels.memory.items():
+        if not (mem.shape.visible & ~mem.known).any():
+            continue  # everything there is to see has been seen
+        area = tunnels.unknown_area(bid, sim.now)
+        if area is None or area.is_empty:
+            continue
+        x0, y0, x1, y1 = area.bounds
+        c = np.arange(x0 - y1, x1 - y0, 0.8)  # 45 degree lines: x - y = c
+        lines = shapely.linestrings(np.stack([np.stack([c + y0, np.full_like(c, y0)], 1), np.stack([c + y1, np.full_like(c, y1)], 1)], 1))
+        for seg in shapely.get_parts(shapely.intersection(lines, area)):
+            if seg.geom_type == "LineString" and seg.length > 0.05:
+                (ax, ay), (bx, by) = seg.coords[0], seg.coords[-1]
+                pygame.draw.line(surface, UNSEEN_HATCH, camera.local(Vec2(ax, ay)), camera.local(Vec2(bx, by)), 1)
+        if frontiers:
+            at = mem.at(sim.now)
+            _cells, pts, rim = mem.frontiers()
+            for (x, y), r in zip((pts + at).tolist(), rim.tolist()):
+                if not r:
+                    pygame.draw.circle(surface, WAY_IN, camera.local(Vec2(x, y)), 3)
+    if frontiers:
+        ships = {a.id: a for a in sim.scenario.agents}
+        for aid, (bid, cell) in sim.exploring.items():
+            mem = tunnels.memory.get(bid)
+            if mem is None or aid not in ships:
+                continue
+            x, y = (np.array(cell) + (mem.shape.ix0, mem.shape.iy0) + 0.5) * CELL + mem.at(sim.now)
+            end = camera.local(Vec2(float(x), float(y)))
+            pygame.draw.line(surface, WAY_IN, camera.local(ships[aid].pos), end, 1)
+            pygame.draw.circle(surface, WAY_IN, end, 6, 2)
 
 
 def draw_fog_raster(

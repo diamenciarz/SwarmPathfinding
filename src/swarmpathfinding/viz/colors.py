@@ -77,3 +77,6 @@ GROUP_COLORS = (
     (100, 220, 220),
 )
 GHOST_HALO = (230, 205, 110, 110)
+# Unseen insides of concave rocks (core/tunnels.py)
+UNSEEN_HATCH = (120, 104, 70)
+WAY_IN = (255, 200, 90)

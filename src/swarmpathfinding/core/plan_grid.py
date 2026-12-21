@@ -78,6 +78,65 @@ def plan_grid(belief: BeliefMap, agent_radius: float = 0.35, resolution: float =
     return grid
 
 
+def regions(belief: BeliefMap, grid: PlanGrid) -> np.ndarray:
+    """Which open cells hang together (4-neighbours): a region number per cell,
+    0 for blocked cells. Two points in different regions have no route between
+    them on what the fleet knows. Cached per planning grid.
+
+    Runs of open cells per row, joined with the runs they touch in the row
+    above (union-find): a few hundred runs instead of 25,000 cells."""
+    hit = belief.derived.get("regions")
+    if hit is not None and hit[0] is grid:
+        return hit[1]
+    h, w = grid.blocked.shape
+    edge = np.diff(np.pad(~grid.blocked, ((0, 0), (1, 1))).astype(np.int8), axis=1)
+    row, first = np.nonzero(edge == 1)
+    last = np.nonzero(edge == -1)[1]  # exclusive
+    parent = list(range(len(row)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    start = np.searchsorted(row, np.arange(h + 1)).tolist()
+    a, b = first.tolist(), last.tolist()
+    for y in range(1, h):
+        i, j = start[y - 1], start[y]
+        while i < start[y] and j < start[y + 1]:
+            if a[i] < b[j] and a[j] < b[i]:
+                parent[root(i)] = root(j)
+            if b[i] < b[j]:
+                i += 1
+            else:
+                j += 1
+    label = np.array([root(i) + 1 for i in range(len(row))], dtype=np.int32)
+    out = np.zeros((h, w + 1), dtype=np.int32)
+    out[row, first] += label
+    out[row, last] -= label
+    out = np.cumsum(out, axis=1)[:, :w]
+    belief.derived["regions"] = (grid, out)
+    return out
+
+
+def nearest_open(grid: PlanGrid, p, reach: float) -> tuple[int, int] | None:
+    """The open cell (x, y) nearest to point p, if its centre is within reach."""
+    cs = grid.cell_size
+    k = int(math.ceil(reach / cs))
+    cx, cy = int(p[0] / cs), int(p[1] / cs)
+    x0, x1 = max(0, cx - k), min(grid.width, cx + k + 1)
+    y0, y1 = max(0, cy - k), min(grid.height, cy + k + 1)
+    if x0 >= x1 or y0 >= y1:
+        return None
+    ys, xs = np.nonzero(~grid.blocked[y0:y1, x0:x1])
+    if not len(xs):
+        return None
+    d = np.hypot((xs + x0 + 0.5) * cs - p[0], (ys + y0 + 0.5) * cs - p[1])
+    j = int(np.argmin(d))
+    return (int(xs[j] + x0), int(ys[j] + y0)) if d[j] <= reach else None
+
+
 def _grid_grid(belief: BeliefMap) -> PlanGrid:
     blocked = belief.occupancy == BLOCKED
     if not belief.freespace_unknown:

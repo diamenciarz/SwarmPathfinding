@@ -135,6 +135,8 @@ traffic: gap key -> { ship id -> time it is due through the gap }
 Handled by the pocket meshes (4.2, 4.3); search, highways, traffic and steering need nothing special, except:
 - Jams (file 5, 5.7) never join a concave cluster, even when they overlap a rock's hull: they are small temporary convex rocks. (Letting them join re-meshed the pocket on every rebuild and made gap plans 2-3x dearer on the lane map.)
 - `crossable` is always true in pockets.
+- **Locating a ship or goal** inside a concave rock's hull: take the pocket triangle that holds it. If none does (it stands in the margin of a wall), take the nearest pocket triangle within `WALL_REACH = 1.0`, never the Delaunay triangle under the hull, which leads straight through rock.
+- Under fog the outline of a concave rock changes as ships look into it, and every new outline comes with a new rock id (file 1, 1.6), so its hull and pockets are meshed again and no highway or measured gap of the old outline survives.
 - A carried highway stops at pocket and mouth gaps (`side_face` is undefined for them).
 - Steering needs a point on the far side of pocket and mouth gaps (4.10), because round a bay's corner the next gap can lie on the near side of the mouth's line.
 

@@ -17,6 +17,9 @@ class PolygonObstacle:
     id: str
     polygon: Polygon
     velocity: Vec2 = field(default_factory=lambda: Vec2(0.0, 0.0))
+    # Rocks with the same `body` are one asteroid (say, cut in two by a tunnel):
+    # they move together, and under fog the space between them has to be seen.
+    body: str | None = None
     _pos: Vec2 | None = field(default=None, repr=False, compare=False)  # cached centroid
     _verts: tuple | None = field(default=None, repr=False, compare=False)  # cached vertices()
 
@@ -30,7 +33,7 @@ class PolygonObstacle:
     def translated(self, delta: Vec2) -> PolygonObstacle:
         # A translated polygon's centroid is the old one plus delta: no GEOS call.
         moved = _translate(self.polygon, delta)
-        return PolygonObstacle(id=self.id, polygon=moved, velocity=self.velocity, _pos=self.position + delta)
+        return PolygonObstacle(id=self.id, polygon=moved, velocity=self.velocity, body=self.body, _pos=self.position + delta)
 
     def vertices(self) -> tuple[Vec2, ...]:
         # Cached: the polygon never changes (moving rocks are new obstacles), and
@@ -126,7 +129,7 @@ class ContinuousWorld:
             if miny < 0 or maxy > self.height:
                 vy = -vy
             if vx != obs.velocity.x or vy != obs.velocity.y:
-                nxt = PolygonObstacle(obs.id, obs.polygon, Vec2(vx, vy), obs._pos)
+                nxt = PolygonObstacle(obs.id, obs.polygon, Vec2(vx, vy), obs.body, obs._pos)
             new_list.append(nxt)
             moved = True
         if moved:

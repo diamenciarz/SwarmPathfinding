@@ -217,6 +217,7 @@ def _cluster_concave(shapes: list, solids: list, pockets: list, loose: set[int] 
     return out
 
 
+WALL_REACH = 1.0  # a point this close to a pocket, but in its wall's margin, counts as in the pocket
 POCKET_MIN_AREA = 0.05  # bays smaller than this (in grown space) are ignored
 
 
@@ -796,7 +797,18 @@ class GapGraph:
         if not len(hits):
             return None
         pockets = [int(f) for f in hits if self.is_pocket[int(f)]]
-        return max(pockets) if pockets else int(hits[0])
+        if pockets:
+            return max(pockets)
+        if self.pocket_tris and self.tree is not None:
+            # In the margin of a concave rock's wall: no pocket triangle holds
+            # the point, but the triangle under the hull it falls in leads
+            # straight through rock. It belongs to the pocket beside it.
+            hulls = [int(i) for i in self.tree.query(Point(pt), predicate="intersects")]
+            if any(self.shapes[i] is not self.solids[i] for i in hulls):
+                near = [(self.face_polys[f].distance(Point(pt)), f) for f in self.faces_near(pt, WALL_REACH) if self.is_pocket[f]]
+                if near:
+                    return min(near)[1]
+        return int(hits[0])
 
     def line_clear(self, a: np.ndarray, b: np.ndarray) -> bool:
         """Can a ship fly straight from a to b without touching a remembered
