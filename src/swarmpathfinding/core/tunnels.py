@@ -316,29 +316,54 @@ class Tunnels:
             out.append(Body(bid, shape, pos, obstacles[idx[0]].velocity, idx))
         return out
 
-    def sights(self, bodies: list[Body], eyes: np.ndarray, reach: float, now: float) -> tuple[np.ndarray, list]:
+    def sights(self, bodies: list[Body], eyes: np.ndarray, reach: np.ndarray, near: float, now: float) -> tuple[np.ndarray, list, np.ndarray, np.ndarray]:
         """Sample points worth testing in this look, and whose they are:
-        (points (n, 2), [(body, first, last, cells)])."""
-        pts, owners, n = [], [], 0
+        (points (n, 2), [(body, first, last, cells)], close?, eyes). `eyes` are (x, y,
+        heading, half angle) and `reach` how far each sees. Whole cells out of
+        every eye's cone are dropped here, cheaply. `close?` marks the points
+        that may lie within `near` of an eye, and the returned indices those eyes."""
+        pts, owners, close, n = [], [], [], 0
+        close_eyes = np.zeros(len(eyes), dtype=bool)
+        far = reach + CELL  # a cell's points lie within 0.71 + POINT_LIFT of its centre
         for b in bodies:
             x0, y0, x1, y1 = b.shape.hull.bounds
-            rel = eyes - b.pos
-            near = (rel[:, 0] > x0 - reach) & (rel[:, 0] < x1 + reach) & (rel[:, 1] > y0 - reach) & (rel[:, 1] < y1 + reach)
-            if not near.any():
+            rel = eyes[:, :2] - b.pos
+            e = np.flatnonzero((rel[:, 0] > x0 - far) & (rel[:, 0] < x1 + far) & (rel[:, 1] > y0 - far) & (rel[:, 1] < y1 + far))
+            if not len(e):
                 continue
             mem = self.memory.get(b.id)
-            c = b.shape.point_cell
-            if mem is None or not self._same_body(mem, b, now):
-                sel = np.ones(len(c), dtype=bool)
-            else:
-                sel = mem.wanted(b.shape)[c[:, 0], c[:, 1]]
+            s = b.shape
+            want = (s.visible if mem is None or not self._same_body(mem, b, now) else mem.wanted(s)) & s.visible
+            i, j = np.nonzero(want)
+            if not len(i):
+                continue
+            dx = (i + s.ix0 + 0.5)[None] * CELL - rel[e, 0, None]
+            dy = (j + s.iy0 + 0.5)[None] * CELL - rel[e, 1, None]
+            d = np.sqrt(dx * dx + dy * dy)
+            by = d <= near + CELL
+            # In the cone: near its axis, or within a cell of it.
+            h, half = eyes[e, 2, None], eyes[e, 3, None]
+            along = dx * np.cos(h) + dy * np.sin(h)
+            across = np.abs(dy * np.cos(h) - dx * np.sin(h))
+            cone = (half >= np.pi / 2) | (across * np.cos(half) - along * np.sin(half) <= CELL)
+            hit = by | ((d <= far[e, None]) & cone)
+            keep = np.zeros(s.shape, dtype=np.int8)
+            keep[i, j] = hit.any(0)
+            keep[i, j] += by.any(0)
+            close_eyes[e[by.any(1)]] = True
+            c = s.point_cell
+            level = keep[c[:, 0], c[:, 1]]
+            sel = level > 0
             if not sel.any():
                 continue
-            p = b.shape.points[sel] + b.pos
+            p = s.points[sel] + b.pos
             pts.append(p)
+            close.append(level[sel] > 1)
             owners.append((b, n, n + len(p), c[sel]))
             n += len(p)
-        return (np.vstack(pts) if pts else np.zeros((0, 2))), owners
+        if not pts:
+            return np.zeros((0, 2)), [], np.zeros(0, dtype=bool), np.zeros(0, dtype=int)
+        return np.vstack(pts), owners, np.concatenate(close), np.flatnonzero(close_eyes)
 
     @staticmethod
     def _same_body(mem: Memory, b: Body, now: float) -> bool:

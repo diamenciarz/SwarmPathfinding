@@ -170,6 +170,8 @@ def draw_unseen(surface: pygame.Surface, camera: Camera, sim, frontiers: bool = 
 
     tunnels = sim.tunnels
     for bid, mem in tunnels.memory.items():
+        if not (mem.shape.visible & ~mem.known).any():
+            continue  # everything there is to see has been seen
         area = tunnels.unknown_area(bid, sim.now)
         if area is None or area.is_empty:
             continue

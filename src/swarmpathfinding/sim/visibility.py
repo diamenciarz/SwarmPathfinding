@@ -425,7 +425,12 @@ def _segments_cross(a: np.ndarray, b: np.ndarray, nrm: np.ndarray, off: np.ndarr
     return (lo <= hi) & ~outside
 
 
-def sampled_in_view(agents: list[Agent], rocks: RockOutlines, points=None, reach: float = 0.05):
+def points_in_view(eyes: list, rocks: RockOutlines, points: np.ndarray) -> np.ndarray:
+    """The points half of `sampled_in_view`, without looking for rocks."""
+    return sampled_in_view(eyes, rocks, points, sight_rocks=False)[1]
+
+
+def sampled_in_view(agents: list[Agent], rocks: RockOutlines, points=None, reach: float = 0.05, sight_rocks: bool = True):
     """(rock seen?, point in view?) for every rock and point (see the notes above)."""
     seen = np.zeros(rocks.n, dtype=bool)
     pts = np.zeros((0, 2)) if points is None or not len(points) else np.asarray(points, dtype=float).reshape(-1, 2)
@@ -452,7 +457,7 @@ def sampled_in_view(agents: list[Agent], rocks: RockOutlines, points=None, reach
     per_eye = np.bincount(fe, minlength=len(seeing))
     eye_start = np.r_[0, np.cumsum(per_eye)[:-1]]
     eye_of, xy, what = [], [], []
-    if len(fe):
+    if len(fe) and sight_rocks:
         k = rocks.sample_count[fr]
         se = np.repeat(fe, k)
         sr = np.repeat(fr, k)

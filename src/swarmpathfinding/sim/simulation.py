@@ -51,6 +51,7 @@ from swarmpathfinding.sim.visibility import (
     RockOutlines,
     VisionView,
     _Eye,
+    points_in_view,
     sampled_in_view,
     vision_pieces,
 )
@@ -524,8 +525,9 @@ class Simulation:
         inner, owners = np.zeros((0, 2)), []
         eyes = [a for a in agents if getattr(a.vision, "radius", 0.0) > 0]
         if bodies and eyes:
-            xy = np.array([(a.pos.x, a.pos.y) for a in eyes])
-            inner, owners = self.tunnels.sights(bodies, xy, max(max(a.vision.radius for a in eyes), NEAR_SIGHT), self.now)
+            look = np.array([(a.pos.x, a.pos.y, a.heading, getattr(a.vision, "half_angle", math.pi)) for a in eyes])
+            reach = np.array([max(a.vision.radius, NEAR_SIGHT) for a in eyes])
+            inner, owners, close, by = self.tunnels.sights(bodies, look, reach, NEAR_SIGHT, self.now)
         n = len(pts)
         every = np.vstack([np.asarray(pts, dtype=float).reshape(-1, 2), inner])
         if sampled:
@@ -542,12 +544,11 @@ class Simulation:
             hit = view.near([obs.polygon for obs in world.obstacles], 0.05)
             in_view = view.contains_xy(every[:, 0], every[:, 1])
         if len(inner):
-            by = xy[(np.abs(xy[:, None, :] - inner[None]).max(2) < NEAR_SIGHT).any(1)]
             if len(by):
                 feel = CircleVision(NEAR_SIGHT)
-                close = [_Eye(Vec2(x, y), 0.0, feel) for x, y in by.tolist()]
+                around = [_Eye(eyes[k].pos, 0.0, feel) for k in by.tolist()]
                 walls = outlines if sampled else RockOutlines(blockers if blockers is not None else _convex_blockers(world)[0])
-                in_view[n:] |= sampled_in_view(close, walls, inner)[1]
+                in_view[n + np.flatnonzero(close)] |= points_in_view(around, walls, inner[close])
         seen: set[str] = set()
         for k, (obs, h) in enumerate(zip(world.obstacles, hit.tolist())):
             if not h:

@@ -2,7 +2,7 @@
 
 How the per-ship plans are scheduled: when a ship plans, when it reuses a neighbour's route, when its route is checked against new map info, and what happens when it gets stuck.
 
-Python reference: `sim/simulation.py` (`order_goal`, `_plan_dirty`, `_check_paths`, `step`, `_watch_stuck`, `_move_agents`).
+Python reference: `sim/simulation.py` (`order_goal`, `_plan_dirty`, `_frontier`, `_watch_progress`, `_check_paths`, `step`, `_watch_stuck`, `_move_agents`).
 
 ## 5.1 Per-ship planning state
 
@@ -15,6 +15,8 @@ plan_gen     ship -> belief generation its route was last checked against
 route_base   ship -> set of rock ids its gap route touched at plan time (5.4)
 retry_at     ship -> time after which a failed ship may plan again
 park_d       ship -> its distance to the goal when it parked (arrived)
+exploring    ship -> (body, frontier cell) it flies to while its goal is unseen (5.8)
+on_grid      ship -> until when it plans with weighted A* instead of the gap graph (5.9)
 next_check   ship -> next time its route is checked (staggered)
 ```
 
@@ -97,7 +99,38 @@ A jam is a rock **for planning only**:
 
 Measured on the matrix (file 2): see docs/08 "Jams". The head-on case appears only where two groups' routes cross a one-lane pass in opposite directions (the lane map with 4 groups); there it turned a permanent deadlock of 20 ships into a few seconds' detour.
 
-## 5.8 Engine notes
+## 5.8 Goals in unseen space (searching for a way in)
+
+A goal can lie inside an asteroid nobody has looked into (file 1, 1.6). The planner would see solid rock there. Instead the ship flies to a **frontier**, looks in, and picks again, until the goal's place is known and reachable. Python: `_frontier`, `_ways_in`, `_watch_explorers`.
+
+Before planning, for each queued ship:
+
+```
+lost   = the goal lies in an unknown cell of some body
+if not lost and (jams exist, or neither goal nor ship is inside any body's hull): plan normally
+region = connected open areas of the plan grid (4-neighbours; label once per grid, ~1 ms in Python)
+if not lost and goal and ship are in the same region: plan normally
+candidates = frontiers with an open plan-grid cell within ENTER_R (1.75), in the ship's region, not left alone
+    first those of the bodies whose hull holds the goal;
+    if there are none, those of the bodies whose hull holds the ship (it is shut in by unseen space)
+pick the lowest   |ship - entry cell| + REST_WEIGHT (1.5) * |frontier - goal| + (RIM_COST (12) if only a rim cell)
+plan to that open cell, and mark the ship as searching
+```
+
+- **A searching ship has not arrived** when its route ends, and never counts as queued behind parked ships.
+- **Pick again** as soon as the frontier's cell is known and the new outline is published, often from far off and by any ship; at most every `EXPLORE_S = 0.3` s per ship.
+- **Leave a frontier alone** for 5 s when the planner finds no way to it, or a ship got there and it is still unknown. After the third time, until that body's memory changes. If every candidate is being left alone, wait `RETRY_S`. If none is left at all, plan to the goal as usual: it really is shut in, and the search ends.
+- The region test replaces failed searches: without it, ships that started inside a half-seen bay tried every frontier outside it in turn.
+
+Measured, 40 ships, caves map (goals deep in bays and tunnels), 4 seeds x 4 settings, weighted A*: 640 of 640 ships home, against 637 when spotting a rock reveals all of it, with the same trip time (26.6 s).
+
+## 5.9 Gap routes that make no progress
+
+A gap route says which gaps to pass, not how to round a rock inside a triangle. Next to a big concave rock, a leg can cut the rock's corner, and avoidance then mills about there for good. The ship keeps moving, so neither the stuck rule nor the jam rule sees it, and planning again gives the same route.
+
+So, for ships on a gap route: remember the shortest way left so far. If it has not shrunk by 0.5 for `NO_NEARER_S = 3.0` s, the ship plans with weighted A* for `GRID_S = 15` s. (Start over when the goal changes or the way left grows by more than 15.)
+
+## 5.10 Engine notes
 
 - Keep the queue and budget in the game's main loop (C#). Planning itself (A*, gap search) can run on a worker thread per frame if the belief caches are read-only during the step; the lab does everything on one thread.
 - Stagger everything that is per-ship and periodic (route checks, avoidance, sight checks) by `frac(id * 0.618034)` so the cost spreads over frames.
