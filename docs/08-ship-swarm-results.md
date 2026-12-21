@@ -566,3 +566,38 @@ What remains for the gap graph is mostly the first ship's search over a part of 
 - *Weighted A\** (0.5-unit grid, w as now) with fleet routes per goal, the straight-line check, the shut-in pocket check (128 cells), traffic off. Default inside dense fields and wherever rocks drift: cheaper there and its worst frames are steadier.
 - *Gap graph* with highways per goal (JOIN_SLACK 0.1), local updates on reveal, rebuild every 1.0 s under drift, traffic bookings on, queue as a cost, CROWD_EXP 48. Default in sparse open space and round concave rocks and caves: cheaper there, and 6-20% shorter routes in caves.
 - *For both*: route sharing on a fresh group order (SHARE_R 4), the route check against the planner's own map (no needless replans), slowing near rocks, and planning spread over frames by a budget. A mix by local rock density (gap graph in open space, A* inside dense clusters) is the natural next step, and in a compiled language the gap graph's per-gap geometry stops being its main cost.
+
+## Hybrid: switching planners by rock density (2026-12-21)
+
+Stan asked for the switch the comparison pointed to: the gap graph in open space, weighted A* in dense fields. It is the planner `hybrid` (`planners/hybrid.py`), playable in the lab like the others.
+
+**How it chooses.** Each plan, separately for each ship:
+
+1. Take the believed rocks' centres, moved to where drift has taken them by now (gathered once per map generation).
+2. Sample the straight line from the ship to its goal every 2 units (`DENSITY_STEP`).
+3. At each sample count the rock centres within 5 units (`DENSITY_R`), as rocks per 100 square units.
+4. If the highest count on the line is above 8 (`DENSE`), weighted A* plans the route; otherwise the gap graph does. Grid worlds always use A*.
+
+Rocks are counted, not the area they cover, because the gap graph's cost grows with the number of gaps, so with the number of rocks: one big cave rock is cheap for it, a cloud of pebbles is not. On the test maps sparse asteroids peak at about 5 rocks per 100 u² (drift clumps them to 6-7), belt cores at 8-17. A threshold of 6 sent 12-15% of sparse-asteroid plans to A* for nothing (+24-28% planning), so it is 8.
+
+A plan is wholly one planner's. A* plans use and feed A*'s fleet routes, gap-graph plans the highways and gap traffic; a ship switching to A* drops its gap bookings. A route made by the gap graph is checked against new rocks as the gap graph's (`route_rocks`), one made by A* as A*'s. A ship replans when the map changes under its route, and then chooses again from where it is. Route sharing on group orders works for both. Under fog only believed rocks count, so a belt is found dense once it has been seen.
+
+**Matrix** (16 scenarios, 40 ships, seeds 1-3, all three planners in one batch; plan ms per frame; trip in s):
+
+| scenario | gap graph | weighted A* | hybrid | A* share in hybrid | hybrid trips |
+|---|---|---|---|---|---|
+| asteroids 1 group still / drift | 0.14 / 0.28 | 0.22 / 0.75 | 0.13 / 0.29 | 0% | as gap graph |
+| asteroids 4 groups still / drift | 0.23 / 0.53 | 0.40 / 0.80 | 0.24 / 0.57 | 0% | as gap graph |
+| belt 1 group still / drift | 0.05 / 1.00 | 0.13 / 0.76 | 0.06 / 0.66 | 0% / 67% | same |
+| belt 4 groups still / drift | 0.40 / 2.10 | 0.44 / 1.02 | 0.41 / 1.17 | 64% / 79% | still 13% longer than A* |
+| belt + lane 1 group still / drift | 0.14 / 0.30 | 0.12 / 0.21 | 0.11 / 0.30 | 69% / 39% | between the two |
+| belt + lane 4 groups still / drift | 0.86 / 1.29 | 0.40 / 0.86 | 0.49 / 1.34 | 52% / 26% | between / longest |
+| caves 1 group still / drift | 0.07 / 0.07 | 0.05 / 0.12 | 0.05 / 0.08 | 0% | as gap graph (16-20% shorter than A*) |
+| caves 4 groups still / drift | 0.23 / 0.33 | 0.22 / 0.31 | 0.24 / 0.31 | 0% | as gap graph (7-9% shorter than A*) |
+
+- The hybrid is within 10% of the cheaper planner in 10 of 16 scenarios and cheaper than both in 3. Its worst 5% of frames are as low as the better planner's, except on the lane map with drift.
+- Arrivals are the same for all three (1866-1868 of 1920).
+- Where it falls short is the lane map with 4 groups (1.2-1.6x the cheaper planner): the straight line to the goal often runs along the open lane while the route itself bends through the belt, so the gap graph gets plans that cross dense rocks. Judging the line is cheap but blind to that; a fix would be to judge the area of the route found, or to let a gap-graph search hand over to A* once it reaches a dense gap.
+- Summed over all 16 scenarios A* alone is still the cheapest (27 s of planning vs 31 s hybrid and 37 s gap graph), because the dense drifting belts dominate the total. In the target scenario (sparse fields) and in caves the hybrid costs what the gap graph costs, 30-60% less than A*, with the gap graph's shorter routes round concave rocks.
+
+**For the Godot rewrite:** the rule is three numbers (`DENSITY_R` 5, `DENSITY_STEP` 2, `DENSE` 8) and one array of rock centres per map generation; the check costs about 0.3 ms per plan here for a map-wide line (numpy), small next to a plan and trivially cheap compiled. Both planners keep their own settings from the section above.
