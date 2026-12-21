@@ -496,7 +496,7 @@ Stan asked where the two methods stand, whether one is simply better, and for a 
 ![both planners on the same maps](img/planners-same-map.png)
 
 - The gap graph looks at 10-140 gaps where A* looks at 400-2,600 cells, but one gap step costs as much as 20-30 cells (shapely geometry from Python). So a single plan costs about the same either way: 7-18 ms for the first ship on these maps, less for ships that follow.
-- Routes are equally short on open maps. In bays and caves the gap graph's routes are 5-8% shorter on this map, because it works on exact geometry while A* hugs cell corners.
+- Routes are about equally long on open maps. In the caves the gap graph's route is 6% shorter (exact geometry, while A* hugs cell corners); into the U bay on the lane map A*'s is 8% shorter. Over many trips (matrix below) the gap graph's trips are shorter in caves.
 - Followers are cheap for both: A* joins the fleet route and the gap graph joins the highway. In the dense field, followers of the gap graph spread over other gaps to avoid queues (traffic bookings), so they cost more than A*'s followers there.
 
 **The matrix** (40 omni ships, fog, cone vision 10, rollout avoidance with slowing near rocks, 75 s, seeds 1-3):
