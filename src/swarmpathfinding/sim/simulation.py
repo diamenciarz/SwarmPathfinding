@@ -23,9 +23,10 @@ from shapely.geometry import Point, Polygon, box
 from swarmpathfinding.core.belief import JAM_PREFIX, BeliefMap, ObstacleRecord, is_jam
 from swarmpathfinding.core.convex import piece_polygons
 from swarmpathfinding.core.geom import Cell, Vec2
-from swarmpathfinding.core.plan_grid import plan_grid
+from swarmpathfinding.core.plan_grid import nearest_open, plan_grid, regions
 from swarmpathfinding.core.registry import create_planner, ensure_builtin_planners
 from swarmpathfinding.core.results import Budget, PathResult
+from swarmpathfinding.core.tunnels import Tunnels, body_of
 from swarmpathfinding.generators.scenarios import (
     Scenario,
     apply_pending_edit,
@@ -49,9 +50,11 @@ from swarmpathfinding.sim.visibility import (
     GridVisionCache,
     RockOutlines,
     VisionView,
+    _Eye,
     sampled_in_view,
     vision_pieces,
 )
+from swarmpathfinding.vision.shapes import CircleVision
 from swarmpathfinding.worlds.continuous import ContinuousWorld, PolygonObstacle
 from swarmpathfinding.worlds.grid import GridWorld
 
@@ -84,7 +87,20 @@ JAM_ALONE_S = 3.0
 JAM_AHEAD = 0.8  # ... centred this far ahead of the ship, along its wish
 JAM_CHECK_S = 0.25
 VISION_EVERY_S = 0.1  # polygon worlds under fog: how often the swarm looks around  # how often an agent without a path tries again
+NO_NEARER_S = 3.0  # gap routes: no progress for this long, and the ship plans with weighted A* instead
+GRID_S = 15.0  # ... for this long
 CHANGES = ("none", "slow_edit")
+# Tunnels under fog (core/tunnels.py). A ship notices the inside of a concave
+# rock this close all round, not only in its cone: it cannot miss the wall
+# beside it, and a ship that reaches a frontier always learns what is there.
+NEAR_SIGHT = 2.0
+ENTER_R = 1.75  # a ship flies to within this of a frontier (where it fits) to look in
+EXPLORE_S = 0.3  # a searching ship picks its next frontier at most this often
+# Which frontier: the way to it, plus the rest of the way to the goal (weighted
+# a little more), plus a handicap for stretches of the outside nobody has seen,
+# where there may be no opening at all.
+REST_WEIGHT = 1.5
+RIM_COST = 12.0
 
 
 @dataclass(slots=True)
@@ -143,6 +159,9 @@ class SimConfig:
     # Head-on blockages and ships stuck on rocks mark a temporary blocked spot
     # (a jam) that planners route round (see JAM_*). Polygon worlds only.
     jams: bool = True
+    # Under fog, the inside of a concave rock (bays, tunnels) is unknown until a
+    # ship looks in. Off: spotting the rock reveals all of it.
+    tunnel_fog: bool = True
     # Cars may back up (three-point turns, and reverse candidates in rollouts).
     car_reverse: bool = True
     # How the fleet decides which rocks it sees under fog in polygon worlds
@@ -178,6 +197,8 @@ class SimStats:
     rock_contact_s: float = 0.0
     orders: int = 0  # goal changes from order churn
     shared_plans: int = 0  # ships that took a nearby ship's fresh route instead of searching
+    grid_rescues: int = 0  # gap-graph ships without progress that switched to weighted A* for a while
+    explore_plans: int = 0  # routes to a frontier of an unseen tunnel, not to the goal itself
     jams: int = 0  # head-on blockages marked as temporary rocks (Simulation._find_jams)
     # collision *events*: a ship starts touching a rock / two ships start overlapping
     rock_hits: int = 0
@@ -238,10 +259,18 @@ class Simulation:
         self.stuck_s: dict[int, float] = {}
         self.still_s: dict[int, float] = {}  # ship -> how long it has wanted to move but stood still
         self.wish: dict[int, tuple[float, float]] = {}  # ship -> its route's wished velocity (before avoidance)
+        self.on_grid: dict[int, float] = {}  # ship -> until when it plans with weighted A* (see _watch_progress)
+        self._rescue: Any = None  # the weighted A* planner for that
+        self._nearest: dict[int, tuple] = {}  # ship -> (goal, shortest way left so far, when)
         self.jams: dict[str, float] = {}  # jam id -> time it expires
         self.no_jam: list = []  # (spot, until): jams lifted because they closed the only way somewhere
         self.next_jam_check = 0.0
         self.n_jams = 0
+        self.tunnels = Tunnels()  # what the fleet has seen inside concave rocks
+        # ship -> (body, frontier cell) it flies to because its goal lies in space
+        # nobody has seen; (None, None) while it waits for a frontier to open up
+        self.exploring: dict[int, tuple] = {}
+        self.explore_at: dict[int, float] = {}  # ship -> earliest next pick
         self.next_check: dict[int, float] = {}
         self.next_vision = 0.0
         self.routes: dict[int, PortalRoute] = {}  # portal steering, for planners that return gaps
@@ -291,6 +320,8 @@ class Simulation:
         self.stuck_s = {}
         self.still_s = {}
         self.wish = {}
+        self._nearest = {}
+        self.on_grid = {}
         self.jams = {}
         self.no_jam = []
         self.next_jam_check = 0.0
@@ -302,6 +333,9 @@ class Simulation:
         self._rocks = None
         self._touching_pairs: set = set()
         self._touching_rocks: set = set()
+        self.tunnels = Tunnels()
+        self.exploring = {}
+        self.explore_at = {}
         self.next_check = {}
         self.park_d = {}  # parked ship -> its distance to the goal when it parked
         self.next_vision = 0.0
@@ -371,6 +405,8 @@ class Simulation:
 
     def arrived(self, agent) -> bool:
         res = self.results.get(agent.id)
+        if agent.id in self.exploring:
+            return False  # at the end of a route to a frontier, not to its goal
         return res is not None and res.success and not self.waypoints.get(agent.id)
 
     @property
@@ -385,8 +421,8 @@ class Simulation:
         world = sc.world
         if isinstance(world, GridWorld):
             return int(np.count_nonzero(sc.belief.stale_cells(world.blocked)))
-        live = {obs.id for obs in world.obstacles}
-        return sum(1 for oid in sc.belief.obstacles if oid not in live and not is_jam(oid))
+        live = {obs.id for obs in world.obstacles} | {obs.body for obs in world.obstacles}
+        return sum(1 for oid in sc.belief.obstacles if body_of(oid) not in live and not is_jam(oid))
 
     def fog_memory(self) -> tuple[list[ObstacleRecord], set[str]]:
         """Split the remembered obstacles for drawing under fog.
@@ -469,43 +505,71 @@ class Simulation:
         self._picture = (view, self.now)  # an unpainted earlier look is dropped
         if self.draw_fog:
             self.fog_picture()
-        seen: set[str] = set()
+        # Concave rocks go through the tunnel memory: a look fills in what it saw
+        # of their inside. Every other rock is known whole once it is spotted.
+        bodies: list = []
+        if c.tunnel_fog and c.vision != "none":
+            if blockers is None:
+                concave = [len(piece_polygons(obs.polygon)) > 1 for obs in world.obstacles]
+            else:
+                concave = (np.bincount(owner, minlength=len(world.obstacles)) > 1).tolist() if owner is not None else [False] * len(world.obstacles)
+            bodies = self.tunnels.bodies(world.obstacles, concave)
+        body_at = {k: b.id for b in bodies for k in b.rocks}
+        memory = self.tunnels.memory
+        # ghost candidates first: records not re-seen keep their identity
+        cands = [rec for rec in belief.obstacles.values()
+                 if len(rec.vertices) >= 3 and not is_jam(rec.id) and body_of(rec.id) not in memory]
+        gone = self.tunnels.ghost_points(bodies, self.now) if memory else []
+        pts = [_ghost_centroid(belief, rec, self.now) for rec in cands] + [(x, y) for _, x, y in gone]
+        inner, owners = np.zeros((0, 2)), []
+        eyes = [a for a in agents if getattr(a.vision, "radius", 0.0) > 0]
+        if bodies and eyes:
+            xy = np.array([(a.pos.x, a.pos.y) for a in eyes])
+            inner, owners = self.tunnels.sights(bodies, xy, max(max(a.vision.radius for a in eyes), NEAR_SIGHT), self.now)
+        n = len(pts)
+        every = np.vstack([np.asarray(pts, dtype=float).reshape(-1, 2), inner])
         if sampled:
-            # ghost candidates first: records not re-seen keep their identity
-            cands = [rec for rec in belief.obstacles.values() if len(rec.vertices) >= 3 and not is_jam(rec.id)]
-            pts = [_ghost_centroid(belief, rec, self.now) for rec in cands]
-            hit, ghost_hit = sampled_in_view(agents, RockOutlines(blockers), pts)
+            outlines = RockOutlines(blockers)
+            hit, in_view = sampled_in_view(agents, outlines, every)
             if owner is not None and len(owner) != len(world.obstacles):
                 per_rock = np.zeros(len(world.obstacles), dtype=bool)
                 per_rock[np.asarray(owner, dtype=int)[hit]] = True
                 hit = per_rock
-            for obs, h in zip(world.obstacles, hit.tolist()):
-                if h:
-                    seen.add(obs.id)
-                    belief.observe_obstacle(_record(obs, self.now))
-            for rec, h in zip(cands, ghost_hit.tolist()):
-                if h and rec.id not in seen:
-                    belief.forget_obstacle(rec.id)
-        elif not view.empty:
+        elif view.empty:
+            hit, in_view = np.zeros(len(world.obstacles), dtype=bool), np.zeros(len(every), dtype=bool)
+        else:
             # 0.05: with shadows the visible area only touches a rock's front face
-            near = view.near([obs.polygon for obs in world.obstacles], 0.05)
-            for obs, hit in zip(world.obstacles, near.tolist()):
-                if hit:
-                    seen.add(obs.id)
-                    belief.observe_obstacle(_record(obs, self.now))
-            # A remembered obstacle whose ghost sits in plain view but is not
-            # actually there was deleted or moved away: forget it.
-            ghosts, xs, ys = [], [], []
-            for rec in belief.obstacles.values():
-                if rec.id in seen or len(rec.vertices) < 3 or is_jam(rec.id):
-                    continue
-                c = _ghost_centroid(belief, rec, self.now)
-                ghosts.append(rec.id)
-                xs.append(c[0])
-                ys.append(c[1])
-            for oid, hit in zip(ghosts, view.contains_xy(xs, ys).tolist()):
-                if hit:
-                    belief.forget_obstacle(oid)
+            hit = view.near([obs.polygon for obs in world.obstacles], 0.05)
+            in_view = view.contains_xy(every[:, 0], every[:, 1])
+        if len(inner):
+            by = xy[(np.abs(xy[:, None, :] - inner[None]).max(2) < NEAR_SIGHT).any(1)]
+            if len(by):
+                feel = CircleVision(NEAR_SIGHT)
+                close = [_Eye(Vec2(x, y), 0.0, feel) for x, y in by.tolist()]
+                walls = outlines if sampled else RockOutlines(blockers if blockers is not None else _convex_blockers(world)[0])
+                in_view[n:] |= sampled_in_view(close, walls, inner)[1]
+        seen: set[str] = set()
+        for k, (obs, h) in enumerate(zip(world.obstacles, hit.tolist())):
+            if not h:
+                continue
+            if k in body_at:
+                seen.add(body_at[k])
+                continue
+            seen.add(obs.id)
+            if memory and (obs.body or obs.id) in memory:
+                self.tunnels.forget(belief, obs.body or obs.id)  # its other half is gone: a plain rock now
+            belief.observe_obstacle(_record(obs, self.now))
+        # A remembered rock whose ghost sits in plain view but is not actually
+        # there was deleted or moved away: forget it.
+        for rec, h in zip(cands, in_view[: len(cands)].tolist()):
+            if h and rec.id not in seen:
+                belief.forget_obstacle(rec.id)
+        for (bid, _x, _y), h in zip(gone, in_view[len(cands) : n].tolist()):
+            if h:
+                self.tunnels.forget(belief, bid)
+        if bodies or memory:
+            self.tunnels.look(belief, bodies, seen, owners, in_view[n:], self.now)
+            seen |= {rid for bid in seen if bid in memory for rid in memory[bid].records}
         self.seen_ids = seen
 
     def fog_picture(self) -> None:
@@ -583,9 +647,28 @@ class Simulation:
             agent = by_id.get(aid)
             if agent is None:
                 continue
-            goal = self.goal_for(agent)
+            order = goal = self.goal_for(agent)
+            # A goal in the unseen inside of a rock: fly to where the unknown
+            # can be entered, look in, and pick again (see `_frontier`).
+            self.exploring.pop(aid, None)
+            if self.tunnels.memory:
+                pick = self._frontier(agent, order)
+                if pick is not None:
+                    self.exploring[aid] = pick[:2]
+                    if pick[0] is None:  # every way in was just tried: wait a moment
+                        self.results[aid] = PathResult(success=False)
+                        self._no_route(aid)
+                        done += 1
+                        continue
+                    goal = pick[2]
+                    self.stats.explore_plans += 1
             record = self.record_focus_trace and aid == focus
-            key = (round(agent.pos.x * 2), round(agent.pos.y * 2), goal.x, goal.y)
+            planner = self.planner
+            if self.on_grid.get(aid, 0.0) > self.now:
+                if self._rescue is None:
+                    self._rescue = create_planner("weighted_a_star")
+                planner = self._rescue
+            key = (round(agent.pos.x * 2), round(agent.pos.y * 2), goal.x, goal.y, planner is self.planner)
             # incremental planners keep per-agent state, so they never share a result
             result = None if record or incremental else cache.get(key)
             gkey = (goal.x, goal.y)
@@ -606,13 +689,20 @@ class Simulation:
             if result is None:
                 t1 = time.perf_counter()
                 budget = Budget(weight=self.config.w, record_trace=record, agent_id=aid, now=self.now)
-                result = self.planner.plan(sc.belief, [agent.pos], goal, budget)
+                result = planner.plan(sc.belief, [agent.pos], goal, budget)
                 if not result.runtime_ms:
                     result.runtime_ms = (time.perf_counter() - t1) * 1000.0
                 cache[key] = result
                 self._count_plan(result)
-                if result.success and len(result.path) >= 2:
+                if result.success and len(result.path) >= 2 and planner is self.planner:
                     leaders.setdefault(gkey, []).append((agent.pos, result))
+            if aid in self.exploring and not self.jams and (not result.success or "retarget" in result.extra):
+                # This planner finds no way to that frontier: try the next.
+                bid, cell = self.exploring[aid]
+                self.tunnels.memory[bid].skip(cell, self.now)
+                cache.pop(key, None)
+                self.dirty.insert(0, aid)
+                continue
             self.ordered.discard(aid)
             self.results[aid] = result
             self.plan_gen[aid] = sc.belief.generation
@@ -646,6 +736,103 @@ class Simulation:
             res = self.results.get(focus)
             self.plan_ms = res.runtime_ms if res else 0.0
 
+    def _no_route(self, aid: int) -> None:
+        self.waypoints[aid] = []
+        self.routes.pop(aid, None)
+        self.route_base.pop(aid, None)
+        self.park_d.pop(aid, None)
+        self.plan_gen[aid] = self.scenario.belief.generation
+        self.retry_at[aid] = self.now + RETRY_S
+
+    # ------------------------------------------------------- unseen tunnels
+
+    def _frontier(self, agent, goal: Vec2) -> tuple | None:
+        """Where to look for a way to `goal`: (body, frontier cell, point to fly
+        to). None when no search is needed (the goal's place is known and there
+        is a way to it) or nothing is left to find out; (None, None, None) when
+        every reachable frontier is being left alone for a moment."""
+        sc = self.scenario
+        t = self.tunnels
+        lost = t.unknown_at(goal, self.now) is not None
+        round_goal, round_ship = t.holding(goal, self.now), t.holding(agent.pos, self.now)
+        if not lost and (self.jams or not (round_goal or round_ship)):
+            return None  # (a jam may be all that is in the way: planning lifts it)
+        grid = plan_grid(sc.belief, agent.radius)
+        region = regions(sc.belief, grid)
+        here = nearest_open(grid, (agent.pos.x, agent.pos.y), ENTER_R)
+        mine = int(region[here[1], here[0]]) if here is not None else 0
+        if not lost:
+            there = nearest_open(grid, (goal.x, goal.y), 1.0)
+            if there is None or mine == 0 or region[there[1], there[0]] == mine:
+                return None
+        waiting = False
+        # First round the goal; if none of that can be reached, the ship itself
+        # is shut in by something unseen (it started inside a bay).
+        for bodies in (round_goal, [b for b in round_ship if b not in round_goal]):
+            best = None
+            for bid in bodies:
+                mem = t.memory[bid]
+                cells, pts, rim, at, reg = self._ways_in(bid, mem, grid, region)
+                ok = reg == mine
+                for k in np.flatnonzero(ok).tolist():
+                    until = mem.left_alone(cells[k])
+                    if until > self.now:
+                        ok[k] = False
+                        waiting = waiting or until < math.inf
+                open_ = np.flatnonzero(ok)
+                if not len(open_):
+                    continue
+                cost = (np.linalg.norm(at[open_] - (agent.pos.x, agent.pos.y), axis=1)
+                        + REST_WEIGHT * np.linalg.norm(pts[open_] - (goal.x, goal.y), axis=1) + RIM_COST * rim[open_])
+                k = int(np.argmin(cost))
+                if best is None or cost[k] < best[0]:
+                    j = int(open_[k])
+                    best = (float(cost[k]), bid, cells[j], Vec2(*at[j].tolist()))
+            if best is not None:
+                return best[1:]
+        return (None, None, None) if waiting else None
+
+    def _ways_in(self, bid: str, mem, grid, region) -> tuple:
+        """A body's frontiers a ship can get to: cells, points, rim?, the open
+        planning cell next to each and its region. Worked out once per map."""
+        cache = self.scenario.belief.derived.setdefault("ways_in", {})
+        hit = cache.get(bid)
+        moved = mem.at(self.now)
+        if hit is not None and hit[0] is grid and hit[1] == mem.version and hit[2] is mem and np.abs(hit[3] - moved).max() < 0.5:
+            return hit[4]
+        cells, pts, rim = mem.frontiers()
+        pts = pts + moved
+        at = [nearest_open(grid, p, ENTER_R) for p in pts]
+        ok = [k for k, c in enumerate(at) if c is not None]
+        xy = np.array([at[k] for k in ok], dtype=int).reshape(-1, 2)
+        out = ([tuple(c) for c in cells[ok].tolist()], pts[ok], rim[ok], (xy + 0.5) * grid.cell_size, region[xy[:, 1], xy[:, 0]])
+        cache[bid] = (grid, mem.version, mem, moved, out)
+        return out
+
+    def _watch_explorers(self) -> None:
+        """Ships flying to a frontier pick again once it has been seen (often
+        from far off, by any ship), or give it up when they are there and it
+        still has not."""
+        for agent in self.scenario.agents:
+            aid = agent.id
+            target = self.exploring.get(aid)
+            if target is None or aid in self.dirty or self.now < self.explore_at.get(aid, 0.0):
+                continue
+            bid, cell = target
+            mem = self.tunnels.memory.get(bid)
+            there = not self.waypoints.get(aid)
+            if bid is None:
+                if self.retry_at.get(aid, 0.0) > self.now:
+                    continue
+            elif mem is not None and not mem.known[cell]:
+                if not there:
+                    continue
+                mem.skip(cell, self.now)
+            elif mem is not None and mem.dirty:
+                continue  # seen, but not on the map yet: a moment more
+            self.explore_at[aid] = self.now + EXPLORE_S
+            self.dirty.append(aid)
+
     def _count_plan(self, result: PathResult) -> None:
         s = self.stats
         s.plans += 1
@@ -678,6 +865,8 @@ class Simulation:
                     continue
                 self.next_check[aid] = self.now + every
             wps = self.waypoints.get(aid)
+            if not wps and aid in self.exploring:
+                continue  # `_watch_explorers` sees to it
             if not wps:
                 if self.retry_at.get(aid, 0.0) <= self.now and self.plan_gen.get(aid) != gen:
                     d = agent.pos.dist(self.goal_for(agent))
@@ -760,6 +949,8 @@ class Simulation:
         self.reveal(periodic=True)
         if isinstance(world, ContinuousWorld) and self.config.jams:
             self._find_jams()
+        if self.exploring:
+            self._watch_explorers()
         self._check_paths()
         self._plan_dirty(None if sync_plans else PLAN_BUDGET_MS)
         for agent in sc.agents:
@@ -875,6 +1066,7 @@ class Simulation:
             self.waypoints[agent.id] = []
             self.routes.pop(agent.id, None)
             self.route_base.pop(agent.id, None)
+            self.exploring.pop(agent.id, None)
             self.ordered.add(agent.id)
             if agent.id not in self.dirty:
                 self.dirty.append(agent.id)
@@ -925,6 +1117,8 @@ class Simulation:
                 left = route.remaining
                 route.advance(agent.pos, self.now, max(pass_eps, 0.6))
                 wps[:] = route.points(self.now, agent.pos)
+                if avoid:
+                    self._watch_progress(agent, wps)
                 if route.truncated and left and not route.remaining and agent.id not in self.dirty:
                     self.dirty.append(agent.id)  # past the planned horizon: look further
             while len(wps) > 1 and agent.pos.dist(wps[0]) < pass_eps:
@@ -951,7 +1145,7 @@ class Simulation:
                 # its route has at most QUEUE_REACH left.
                 if len(wps) == 1 and agent.pos.dist(wps[0]) < max(agent.radius, end_eps):
                     wps.pop(0)
-                elif self._touches_parked(agent, parked) and (len(wps) == 1 or _route_left(agent.pos, wps, QUEUE_REACH) <= QUEUE_REACH):
+                elif agent.id not in self.exploring and self._touches_parked(agent, parked) and (len(wps) == 1 or _route_left(agent.pos, wps, QUEUE_REACH) <= QUEUE_REACH):
                     wps.clear()
             if not wps:
                 res = self.results.get(agent.id)
@@ -1182,6 +1376,24 @@ class Simulation:
         self._detours[aid] = (best[1], target)
         return best[1]
 
+    def _watch_progress(self, agent, wps: list[Vec2]) -> None:
+        """A ship on a gap route whose way left to go has not shrunk for
+        NO_NEARER_S takes weighted A* routes for GRID_S seconds. Inside one
+        triangle a gap route can cut a big rock's corner; avoidance then mills
+        about there for good, and planning again gives the same route."""
+        aid = agent.id
+        goal = self.exploring.get(aid) or self.goal_for(agent)
+        left = _route_left(agent.pos, wps, 1e9)
+        held = self._nearest.get(aid)
+        if held is None or held[0] != goal or left < held[1] - 0.5 or left > held[1] + 15.0:
+            self._nearest[aid] = (goal, left, self.now)
+        elif self.now - held[2] >= NO_NEARER_S:
+            del self._nearest[aid]
+            self.on_grid[aid] = self.now + GRID_S
+            self.stats.grid_rescues += 1
+            if aid not in self.dirty:
+                self.dirty.append(aid)
+
     def _sight_rocks(self):
         sc = self.scenario
         b = sc.belief
@@ -1306,6 +1518,23 @@ class Simulation:
         for obs in reversed(world.obstacles):
             if obs.polygon.contains(p):
                 world.remove_obstacle(obs.id)
+                self.after_edit(sync=sync)
+                return True
+        return False
+
+    def reshape_rock(self, obstacle_id: str, polygon: Polygon, sync: bool = True) -> bool:
+        """Change a rock's true outline (a tunnel falls in, or a new one opens).
+        Under fog the fleet keeps its old picture until a ship looks again."""
+        world = self.scenario.world if self.scenario else None
+        if not isinstance(world, ContinuousWorld):
+            return False
+        for k, obs in enumerate(world.obstacles):
+            if obs.id == obstacle_id:
+                world.obstacles[k] = PolygonObstacle(obs.id, polygon, obs.velocity, obs.body)
+                world.invalidate()
+                if self.space is not None and obs.id in self.obstacle_bodies:
+                    remove_obstacle_body(self.space, self.obstacle_bodies.pop(obs.id))
+                    self.movers.pop(obs.id, None)
                 self.after_edit(sync=sync)
                 return True
         return False
