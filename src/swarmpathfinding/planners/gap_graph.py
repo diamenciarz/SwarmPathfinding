@@ -72,6 +72,8 @@ LANE = 1.2  # extra free width each further ship side by side needs (2 radii + s
 HEADWAY = LANE / CRUISE  # seconds one ship occupies a lane of a gap (~0.2 s)
 TRAFFIC_WINDOW = 4.0  # bookings older than this (relative to a ship's own time) are ignored
 GOAL = -1  # node id of the goal in the search
+CROWD_EXP = 48  # gaps a search may expand while dodging queues before it gives up dodging
+CROWDED = object()  # _search result: gave up dodging queues
 JOIN_SLACK = 0.1  # a ship joins a highway at once when it is within 10% of a lower bound on any route
 DELAUNAY, POCKET, MOUTH = 0, 1, 2  # Gap.kind
 LOCAL_MAX = 12  # more rocks found or forgotten at once than this: rebuild the whole graph
@@ -1124,6 +1126,7 @@ class GapGraphPlanner(BasePathfinder):
     )
     overlays = ("gaps by width (red = closed; only gaps a search looked at)", "chosen gaps", "highways: routes found so far, reused by later ships (magenta)", "this search: gaps it looked at (white dots)", "gap traffic: ships due / lanes (orange = over)")
     frees_start = False
+    traffic = True  # fleet traffic bookings: crowds spread over gaps by width
     capabilities = {
         ("world", "continuous"): designed("sparse rocks: a route is the list of gaps to pass; concave rocks' bays and tunnels are meshed"),
         ("world", "grid"): cannot("merged grid walls are concave masses, not rocks; use a grid planner"),
@@ -1170,7 +1173,8 @@ class GapGraphPlanner(BasePathfinder):
         extra["fleet_table"] = self
         # Fleet traffic: gap key -> {ship: time it is due through the gap}.
         traffic = belief.derived.setdefault("gap_traffic", {})
-        me = getattr(budget, "agent_id", None)
+        # (with traffic off no ship books, so every gap is free of queues)
+        me = getattr(budget, "agent_id", None) if self.traffic else None
         held = set(self._release(traffic, me, now))
         extra["traffic"] = traffic
         jammed = [False]
@@ -1201,8 +1205,16 @@ class GapGraphPlanner(BasePathfinder):
         searched: list[int] = []
         for attempt in range(2):
             start_faces = [fs] if attempt == 0 else graph.faces_near(s, self.agent_radius + MARGIN + 0.6)
-            found, n = self._search(graph, field, s, gl, fg, start_faces, jam, searched)
+            found, n = self._search(graph, field, s, gl, fg, start_faces, jam, searched, crowded=lambda: jammed[0])
             expansions += n
+            if found is CROWDED:
+                # Queues everywhere (a big order through a dense field): looking
+                # for a free way round costs hundreds of gaps, so take the way
+                # that ignores the queues; the ship waits its turn in the gaps.
+                found, n = self._search(graph, field, s, gl, fg, start_faces, lambda g, d: 0.0, searched)
+                expansions += n
+                extra["crowded"] = True
+                jammed[0] = False  # that route is the best one for the map: later ships may follow it
             if found is not None:
                 break
         extra["searched"] = searched
@@ -1228,6 +1240,7 @@ class GapGraphPlanner(BasePathfinder):
             n_new = len(chain) if joined is None else chain.index(joined)
             field.add(chain, ats, exits, [total - c for c in costs], n_new)
         self._book(traffic, me, chain, due, key_of, now)
+        extra["booking"] = (list(chain), list(due), ats[0], key_of)
         return self._result(chain, start, goal, graph, extra, expansions, t0, False)
 
     def route_rocks(self, belief: Any, pts: Sequence[Vec2], now: float) -> frozenset:
@@ -1253,7 +1266,8 @@ class GapGraphPlanner(BasePathfinder):
                 out.add(rid)
         return frozenset(out)
 
-    def _search(self, graph: GapGraph, field: GoalField, s: np.ndarray, gl: np.ndarray, fg: int, start_faces, jam, searched):
+    def _search(self, graph: GapGraph, field: GoalField, s: np.ndarray, gl: np.ndarray, fg: int, start_faces, jam, searched,
+                crowded=None):
         """A* over gaps from the ship. h = a highway's cost to go where the gap
         is on one, else the straight distance to the goal. It stops at the
         first gap it takes off the heap that is on a highway (and the highway
@@ -1308,20 +1322,23 @@ class GapGraphPlanner(BasePathfinder):
         def into_of(g: int) -> int | None:
             return next((f for f in graph.gaps[g].faces if f != came[g]), None)
 
+        waits: dict[int, float] = {}  # highway gap -> queueing ahead on the highway from it (distance)
+
         def offer(g: int) -> None:
             """g was just reached: if it is on a highway (crossed the same way), note the join."""
-            if g in togo and field.exit.get(g) == into_of(g) and cost[g] + togo[g] < best[0]:
-                best[0], best[1] = cost[g] + togo[g], g
+            if g in togo and field.exit.get(g) == into_of(g):
+                total = cost[g] + togo[g] + waits.get(g, 0.0)
+                if total < best[0]:
+                    best[0], best[1] = total, g
 
-        def free_ahead(g: int) -> bool:
-            """No ship queues anywhere on the highway after g."""
-            dist, prev = cost[g], at[g]
+        def wait_ahead(g: int) -> float:
+            """Queueing on the highway after g, as distance (0: no ship queues there)."""
+            dist, prev, wait = cost[g], at[g], 0.0
             for j in field.suffix(g)[1:]:
                 dist += float(np.linalg.norm(field.at[j] - prev))
                 prev = field.at[j]
-                if jam(j, dist) > 0.0:
-                    return False
-            return True
+                wait += jam(j, dist + wait)
+            return wait
 
         def finish(g: int, end_total: float, joined: int | None):
             chain = [g]
@@ -1354,16 +1371,32 @@ class GapGraphPlanner(BasePathfinder):
                 gj = best[1]
                 best[0], best[1] = math.inf, None
                 total = cost[gj] + togo[gj]
-                if field.exit.get(gj) == into_of(gj) and free_ahead(gj):
-                    return finish(gj, total, gj)
+                if field.exit.get(gj) != into_of(gj):
+                    continue
+                if gj not in waits:
+                    # A queue on the highway is a cost, not a wall: the join is
+                    # re-offered with the wait added, and taken once it is still
+                    # within JOIN_SLACK of every other way. (Refusing any queued
+                    # highway made a ship in a group order search hundreds of gaps.)
+                    waits[gj] = wait_ahead(gj)
+                    if waits[gj] > 0.0:
+                        offer(gj)
+                        continue
+                return finish(gj, total, gj)
             n += 1
+            if crowded is not None and n > CROWD_EXP and crowded():
+                return CROWDED, n
             searched.append(g)
             gap = graph.gaps[g]
             into = into_of(g)
             if into is None:
                 continue  # an edge of the map
-            if g in togo and field.exit.get(g) == into and free_ahead(g):
-                return finish(g, c + togo[g], g)
+            if g in togo and field.exit.get(g) == into:
+                if g not in waits:
+                    waits[g] = wait_ahead(g)
+                if waits[g] == 0.0:
+                    return finish(g, c + togo[g], g)
+                offer(g)  # queued ahead: a join at its cost with the wait
             if g not in tried_tail:
                 tried_tail.add(g)
                 d_goal = float(np.linalg.norm(gl - at[g]))
@@ -1394,10 +1427,29 @@ class GapGraphPlanner(BasePathfinder):
                     heapq.heappush(heap, (c2 + h(g2), c2, g2))
                     offer(g2)
         gj = best[1]
-        if gj is not None and field.exit.get(gj) == into_of(gj) and free_ahead(gj):
+        if gj is not None and field.exit.get(gj) == into_of(gj):
             return finish(gj, cost[gj] + togo[gj], gj)
         return None, n
 
+
+    def forget(self, belief: Any, ships, now: float) -> None:
+        """Drop the bookings of ships that were just given a new order."""
+        traffic = belief.derived.get("gap_traffic")
+        if traffic is not None:
+            for me in ships:
+                self._release(traffic, me, now)
+
+    def adopt(self, belief: Any, result: PathResult, me, pos: Vec2, now: float) -> None:
+        """Ship `me` at `pos` takes `result`, a route just planned for a ship
+        next to it (a group order, see Simulation._plan_dirty): book its own
+        place in the route's gaps, due by its own distance to the first one."""
+        if not self.traffic or me is None or "booking" not in result.extra:
+            return
+        chain, due, at0, key_of = result.extra["booking"]
+        traffic = belief.derived.setdefault("gap_traffic", {})
+        self._release(traffic, me, now)
+        shift = math.hypot(at0[0] - pos.x, at0[1] - pos.y) - due[0]
+        self._book(traffic, me, chain, [d + shift for d in due], key_of, now)
 
     def _release(self, traffic: dict, me, now: float) -> tuple:
         """Forget this ship's earlier bookings (returned), and bookings long past."""

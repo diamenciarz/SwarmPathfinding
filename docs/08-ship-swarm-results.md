@@ -533,3 +533,36 @@ Stan's questions: the gap graph spreads crowds over gaps (traffic bookings), so 
 Kept off: it shortens trips only in crowded still belts, doesn't get more ships home, and costs 1.5-4.7x planning.
 
 **Gap-graph reuse.** In the running sim (40 ships, 4 groups), 50-75% of plans join a highway, about half of them without expanding any gap. Full searches are mostly the first ship to a goal, ships far from any highway, and plans after a drift rebuild. The 73 ms in the picture came from 10 ships planned in the same instant: each follower booked behind the others, so the highway had a queue and the search looked for another way round (the crowd spreading working as designed), and ships out of view of the highway proved first that no shorter way existed (70-120 gaps). A short search pulled onto a nearby queue-free highway cut those followers to 18 ms, but made no difference in the running sim (±10%, within noise), so it was not kept.
+
+## Gap-graph traffic, and one order for 50 ships (2026-12-21)
+
+Stan's questions: since traffic didn't pay for A*, does it pay for the gap graph? And when a player selects 50 ships and sends them from one spot to one goal, is any of the planning wasted?
+
+**Gap-graph traffic on vs off** (`GapGraphPlanner.traffic`, full matrix, one batch). With bookings on, planning costs about 1.3x (0-140% more depending on scenario). In return the crowded still belt with 4 groups gets 90 instead of 80 of 120 ships home, ships stand stuck less (asteroids 1 group still: 139 → 65 s; belt 4 groups still: 2096 → 1751 s), rock hits drop 10-25% in several scenarios and some trips are 2-12% shorter. Unlike A*, the gap graph keeps traffic on: its bookings are cheap (one dictionary per gap, no extra map), and its crowds do spread.
+
+**One order for 50 ships.** Before this change every ship of the order searched on its own, in the same instant. Each one booked its place, so the next found a queue on the route and searched for another way round: 50 full searches, up to 12,935 gaps expanded and 2 s for one click. What changed:
+
+- **Route sharing on a fresh order** (`Simulation._plan_dirty`, `SHARE_R = 4`). A ship that was just ordered, within 4 units of a ship already planned in this step for the same goal, with a clear line to that ship and to the route's first point, takes that route instead of searching. It still steers from where it stands, and with the gap graph it books its own place in the route's gaps (`GapGraphPlanner.adopt`). Only ships of a fresh order share: when sharing was also used for ordinary replans, ships jammed in a crowd all kept the same route instead of spreading, and the crowded belt lost 14 of 90 arrivals.
+- **Old bookings are dropped on a new order** (`GapGraphPlanner.forget`), so the new routes don't dodge the ships' own old places.
+- **A queue is a cost, not a wall.** A search may join a highway that has a queue ahead, paying the wait, instead of looking for a way round every queued highway.
+- **Queue dodging is capped**: after 48 gaps expanded (`CROWD_EXP`) the search stops counting queues and finds the plain shortest route, which is stored as a highway for the ships behind.
+- **Portal funnel in plain float maths** (`sim/portal.funnel_fractions`), 10x faster (1.0 → 0.1 ms for 20 portals; 3 of 5,000 random cases differ by 1 ulp).
+
+Planning for the whole order (50 omni ships in one clump, sent to the far side of the map, no fog, seeds 1-3, one batch):
+
+| map | gap graph before | gap graph after | weighted A* before | weighted A* after |
+|---|---|---|---|---|
+| sparse asteroids | 191-1591 ms, 50 searches | 48-146 ms, 6-9 searches | 35-72 ms | 13-37 ms, 7-9 searches |
+| dense belt | 806-2001 ms | 141-204 ms, 8-9 | 57-83 ms | 27-32 ms, 6-7 |
+| belt + lane + concave | 48-1910 ms | 23-219 ms, 6-12 | 19-65 ms | 8-58 ms, 7-10 |
+| caves | 93-569 ms | 33-71 ms, 4-5 | 50-136 ms | 18-39 ms, 4-7 |
+
+What remains for the gap graph is mostly the first ship's search over a part of the map nobody has crossed yet: measuring each new gap (free width, clear views) is shapely geometry from Python, about 20 ms per plan on the dense belt, and building each ship's portal route (0.5 ms per ship). Both are plain array work that a compiled rewrite does in microseconds. A game would also spread such an order over a few frames (the sim's planning budget already does).
+
+**Ordinary play** (full matrix, gap graph, base vs new, one batch, 3 seeds): planning per frame 11% lower in total, 1868 instead of 1852 of 1920 ships home, stuck time 9% lower, rock hits within noise. Weighted A* is unchanged in ordinary play (its only change is the sharing on fresh orders).
+
+**Recommendation for the rewrite.** Both planners stay worth having, with these settings:
+
+- *Weighted A\** (0.5-unit grid, w as now) with fleet routes per goal, the straight-line check, the shut-in pocket check (128 cells), traffic off. Default inside dense fields and wherever rocks drift: cheaper there and its worst frames are steadier.
+- *Gap graph* with highways per goal (JOIN_SLACK 0.1), local updates on reveal, rebuild every 1.0 s under drift, traffic bookings on, queue as a cost, CROWD_EXP 48. Default in sparse open space and round concave rocks and caves: cheaper there, and 6-20% shorter routes in caves.
+- *For both*: route sharing on a fresh group order (SHARE_R 4), the route check against the planner's own map (no needless replans), slowing near rocks, and planning spread over frames by a budget. A mix by local rock density (gap graph in open space, A* inside dense clusters) is the natural next step, and in a compiled language the gap graph's per-gap geometry stops being its main cost.

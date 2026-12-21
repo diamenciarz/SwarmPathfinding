@@ -59,6 +59,7 @@ AGENT_SPEED = 6.0  # world units per second
 WAYPOINT_EPS = 0.2
 ARRIVE_EPS = 0.5
 PLAN_BUDGET_MS = 8.0  # replanning time per step; the rest waits for the next step
+SHARE_R = 4.0  # ships this close (with a clear line) share one route in a group order
 STUCK_S = 1.0  # a ship pinned this long replans from where it is
 RETRY_S = 0.5
 QUEUE_REACH = 4.0  # a ship touching a parked one counts as arrived with at most this much route left
@@ -157,6 +158,7 @@ class SimStats:
     # ship-seconds spent touching a rock (polygon worlds), arrived ships excluded
     rock_contact_s: float = 0.0
     orders: int = 0  # goal changes from order churn
+    shared_plans: int = 0  # ships that took a nearby ship's fresh route instead of searching
     # collision *events*: a ship starts touching a rock / two ships start overlapping
     rock_hits: int = 0
     ship_hits: int = 0
@@ -199,6 +201,7 @@ class Simulation:
         self._round_due: dict[int, float] = {}  # ship -> next blocked-line check
         self._detours: dict[int, tuple] = {}  # ship -> (corner to steer round, the target it was for)
         self.dirty: list[int] = []
+        self.ordered: set[int] = set()  # ships given a new order and not yet planned (route sharing)
         self.plan_ms = 0.0
         self.record_focus_trace = False
         self.orca_debug = None  # OrcaDebug / AvoidDebug for the focus agent, when avoidance runs
@@ -298,6 +301,7 @@ class Simulation:
         self._detours.clear()
         self._sight_tree = None
         self.dirty = []
+        self.ordered = set()
         self.stats = SimStats(travelled={a.id: 0.0 for a in self.scenario.agents})
         self.planner = create_planner(c.planner)
         self.reveal()
@@ -531,6 +535,16 @@ class Simulation:
         t0 = time.perf_counter()
         cache: dict[tuple, PathResult] = {}
         incremental = bool(getattr(self.planner, "incremental", False))
+        # Ships of one order standing together share a route (a player sends 50
+        # ships from one spot to one goal): a ship just ordered, within SHARE_R of a ship
+        # already planned in this call, with a clear line to it and to that
+        # route's first point, takes its route instead of searching. Only on
+        # a fresh order: in later replans (ships jammed in a crowd) a shared
+        # route would keep the whole crowd on one choice instead of spreading. Each
+        # still steers from where it is and books its own place in the gaps.
+        leaders: dict[tuple, list] = {}
+        adopt = getattr(self.planner, "adopt", None)
+        grid = None
         done = 0
         while self.dirty:
             if budget_ms is not None and done and (time.perf_counter() - t0) * 1000.0 > budget_ms:
@@ -544,6 +558,21 @@ class Simulation:
             key = (round(agent.pos.x * 2), round(agent.pos.y * 2), goal.x, goal.y)
             # incremental planners keep per-agent state, so they never share a result
             result = None if record or incremental else cache.get(key)
+            gkey = (goal.x, goal.y)
+            if result is None and not record and not incremental and SHARE_R > 0.0 and aid in self.ordered:
+                for lpos, lres in leaders.get(gkey, ()):
+                    if agent.pos.dist(lpos) > SHARE_R:
+                        continue
+                    if grid is None:
+                        grid = plan_grid(sc.belief, agent.radius)
+                    m = grid.cell_size * 1.5 if sc.belief.kind == "continuous" else 0.0
+                    if grid.segment_blocked(agent.pos, lpos, m, m) or grid.segment_blocked(agent.pos, lres.path[1], m, 0.0):
+                        continue
+                    result = lres
+                    self.stats.shared_plans += 1
+                    if adopt is not None:
+                        adopt(sc.belief, lres, aid, agent.pos, self.now)
+                    break
             if result is None:
                 t1 = time.perf_counter()
                 budget = Budget(weight=self.config.w, record_trace=record, agent_id=aid, now=self.now)
@@ -552,6 +581,9 @@ class Simulation:
                     result.runtime_ms = (time.perf_counter() - t1) * 1000.0
                 cache[key] = result
                 self._count_plan(result)
+                if result.success and len(result.path) >= 2:
+                    leaders.setdefault(gkey, []).append((agent.pos, result))
+            self.ordered.discard(aid)
             self.results[aid] = result
             self.plan_gen[aid] = sc.belief.generation
             self.park_d.pop(aid, None)
@@ -729,8 +761,12 @@ class Simulation:
             self.waypoints[agent.id] = []
             self.routes.pop(agent.id, None)
             self.route_base.pop(agent.id, None)
+            self.ordered.add(agent.id)
             if agent.id not in self.dirty:
                 self.dirty.append(agent.id)
+        forget = getattr(self.planner, "forget", None)
+        if forget is not None:  # their old bookings would make the new routes dodge them
+            forget(sc.belief, [a.id for a in sc.agents if a.group == group], self.now)
         sc.goals = tuple(dict.fromkeys(self.goal_for(a) for a in sc.agents))
 
     def run(self, max_time: float = 60.0, dt: float = 1.0 / 30.0) -> bool:
