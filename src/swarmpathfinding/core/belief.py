@@ -23,6 +23,17 @@ DRIFT_BUMP = 1.5
 GHOST_GROWTH = 0.1
 GHOST_MAX_GROWTH = 2.0
 
+# Jams (sim/simulation.py, Simulation._find_jams): a spot where ships meet
+# head-on in a pass too narrow to get by each other is marked as a temporary
+# rock in the fleet's memory, so planners route round it. Jams are not real
+# rocks: vision never sees or forgets them, avoidance and physics ignore them.
+JAM_PREFIX = "jam:"
+
+
+def is_jam(obstacle_id) -> bool:
+    return isinstance(obstacle_id, str) and obstacle_id.startswith(JAM_PREFIX)
+
+
 UNKNOWN = np.int8(-1)
 FREE = np.int8(0)
 BLOCKED = np.int8(1)

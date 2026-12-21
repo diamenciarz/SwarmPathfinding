@@ -20,7 +20,7 @@ import numpy as np
 import shapely
 from shapely.geometry import Point, Polygon, box
 
-from swarmpathfinding.core.belief import BeliefMap, ObstacleRecord
+from swarmpathfinding.core.belief import JAM_PREFIX, BeliefMap, ObstacleRecord, is_jam
 from swarmpathfinding.core.convex import piece_polygons
 from swarmpathfinding.core.geom import Cell, Vec2
 from swarmpathfinding.core.plan_grid import plan_grid
@@ -67,6 +67,22 @@ PARK_SLACK = 15.0  # a parked ship pushed this much farther from its goal by the
 SIGHT_EVERY_S = 0.2  # how often a ship looks for a farther path point in clear view
 SIGHT_RANGE = 20.0  # ... up to this far ahead
 SIGHT_MARGIN = 0.15  # ... with this much room beyond its radius
+# Jams: two ships held still for JAM_STILL_S, wanting to go opposite ways,
+# touching or nearly, with each in front of the other, are stuck head-on in a
+# pass too narrow to get by. The spot between them becomes a temporary rock of
+# radius JAM_R in the fleet's memory for JAM_S seconds: routes through it are
+# replanned round it, and the ships in it plan their way out (Stan: getting
+# stuck is far worse than a detour).
+JAM_STILL_S = 1.0
+JAM_TOUCH = 2.0  # gap between the two hulls (beyond 2 radii) that still counts as meeting: avoidance stops them short of touching
+JAM_R = 0.6
+JAM_S = 5.0
+# A ship held still for JAM_ALONE_S with no ship just ahead of it is stuck on
+# rocks where its route says there is room (a pass a little narrower than the
+# plan thought): the spot just ahead of it becomes a jam too.
+JAM_ALONE_S = 3.0
+JAM_AHEAD = 0.8  # ... centred this far ahead of the ship, along its wish
+JAM_CHECK_S = 0.25
 VISION_EVERY_S = 0.1  # polygon worlds under fog: how often the swarm looks around  # how often an agent without a path tries again
 CHANGES = ("none", "slow_edit")
 
@@ -124,6 +140,9 @@ class SimConfig:
     # their predicted paths fit the room there. 0 = off.
     tight_speed: float = 1.0
     tight_reach: float = 1.5
+    # Head-on blockages and ships stuck on rocks mark a temporary blocked spot
+    # (a jam) that planners route round (see JAM_*). Polygon worlds only.
+    jams: bool = True
     # Cars may back up (three-point turns, and reverse candidates in rollouts).
     car_reverse: bool = True
     # How the fleet decides which rocks it sees under fog in polygon worlds
@@ -159,6 +178,7 @@ class SimStats:
     rock_contact_s: float = 0.0
     orders: int = 0  # goal changes from order churn
     shared_plans: int = 0  # ships that took a nearby ship's fresh route instead of searching
+    jams: int = 0  # head-on blockages marked as temporary rocks (Simulation._find_jams)
     # collision *events*: a ship starts touching a rock / two ships start overlapping
     rock_hits: int = 0
     ship_hits: int = 0
@@ -217,6 +237,11 @@ class Simulation:
         self.chassis_debug: dict[int, ChassisDebug] = {}
         self.stuck_s: dict[int, float] = {}
         self.still_s: dict[int, float] = {}  # ship -> how long it has wanted to move but stood still
+        self.wish: dict[int, tuple[float, float]] = {}  # ship -> its route's wished velocity (before avoidance)
+        self.jams: dict[str, float] = {}  # jam id -> time it expires
+        self.no_jam: list = []  # (spot, until): jams lifted because they closed the only way somewhere
+        self.next_jam_check = 0.0
+        self.n_jams = 0
         self.next_check: dict[int, float] = {}
         self.next_vision = 0.0
         self.routes: dict[int, PortalRoute] = {}  # portal steering, for planners that return gaps
@@ -265,6 +290,11 @@ class Simulation:
         self.chassis_debug = {}
         self.stuck_s = {}
         self.still_s = {}
+        self.wish = {}
+        self.jams = {}
+        self.no_jam = []
+        self.next_jam_check = 0.0
+        self.n_jams = 0
         self.avoid_prev = {}
         self.avoid_ms = 0.0
         self.avoid_frame = 0
@@ -356,7 +386,7 @@ class Simulation:
         if isinstance(world, GridWorld):
             return int(np.count_nonzero(sc.belief.stale_cells(world.blocked)))
         live = {obs.id for obs in world.obstacles}
-        return sum(1 for oid in sc.belief.obstacles if oid not in live)
+        return sum(1 for oid in sc.belief.obstacles if oid not in live and not is_jam(oid))
 
     def fog_memory(self) -> tuple[list[ObstacleRecord], set[str]]:
         """Split the remembered obstacles for drawing under fog.
@@ -428,7 +458,7 @@ class Simulation:
             for obs in world.obstacles:
                 live.add(obs.id)
                 belief.observe_obstacle(_record(obs, self.now))
-            for oid in [oid for oid in belief.obstacles if oid not in live]:
+            for oid in [oid for oid in belief.obstacles if oid not in live and not is_jam(oid)]:
                 belief.forget_obstacle(oid)
             self.seen_ids = live
             return
@@ -442,7 +472,7 @@ class Simulation:
         seen: set[str] = set()
         if sampled:
             # ghost candidates first: records not re-seen keep their identity
-            cands = [rec for rec in belief.obstacles.values() if len(rec.vertices) >= 3]
+            cands = [rec for rec in belief.obstacles.values() if len(rec.vertices) >= 3 and not is_jam(rec.id)]
             pts = [_ghost_centroid(belief, rec, self.now) for rec in cands]
             hit, ghost_hit = sampled_in_view(agents, RockOutlines(blockers), pts)
             if owner is not None and len(owner) != len(world.obstacles):
@@ -467,7 +497,7 @@ class Simulation:
             # actually there was deleted or moved away: forget it.
             ghosts, xs, ys = [], [], []
             for rec in belief.obstacles.values():
-                if rec.id in seen or len(rec.vertices) < 3:
+                if rec.id in seen or len(rec.vertices) < 3 or is_jam(rec.id):
                     continue
                 c = _ghost_centroid(belief, rec, self.now)
                 ghosts.append(rec.id)
@@ -601,6 +631,14 @@ class Simulation:
                 self.waypoints[aid] = list(result.path[1:])
             else:
                 self.waypoints[aid] = []
+                if not result.success and self.jams:
+                    # A jam may close the only way to a goal (the mouth of a
+                    # bay): then going round is impossible. Lift every jam and
+                    # plan again at once; those spots are not marked again for JAM_S.
+                    self._lift_jams()
+                    cache.pop(key, None)
+                    self.dirty.insert(0, aid)
+                    continue
                 if not result.success:
                     self.retry_at[aid] = self.now + RETRY_S
             done += 1
@@ -720,6 +758,8 @@ class Simulation:
             self.next_churn += float(self.config.churn_s)
             self.churn_order()
         self.reveal(periodic=True)
+        if isinstance(world, ContinuousWorld) and self.config.jams:
+            self._find_jams()
         self._check_paths()
         self._plan_dirty(None if sync_plans else PLAN_BUDGET_MS)
         for agent in sc.agents:
@@ -730,6 +770,80 @@ class Simulation:
                 self.park_d[agent.id] = agent.pos.dist(self.goal_for(agent))
         self.stats.frame_plan_ms.append(self.stats.plan_ms - plan0)
         self.stats.frame_avoid_ms.append(self.avoid_ms - avoid0)
+
+    def _lift_jams(self) -> None:
+        belief = self.scenario.belief
+        for jid in list(self.jams):
+            rec = belief.obstacles.get(jid)
+            if rec is not None:
+                self.no_jam.append((rec.position, self.now + JAM_S))
+            belief.forget_obstacle(jid)
+        self.jams.clear()
+
+    def _find_jams(self) -> None:
+        """Mark head-on blockages as temporary rocks, and drop expired ones
+        (see JAM_*). Both changes bump the map, so routes are checked again."""
+        sc = self.scenario
+        belief = sc.belief
+        for jid in [j for j, t in self.jams.items() if t <= self.now]:
+            del self.jams[jid]
+            belief.forget_obstacle(jid)
+        if self.now < self.next_jam_check:
+            return
+        self.next_jam_check = self.now + JAM_CHECK_S
+        held = [a for a in sc.agents if self.still_s.get(a.id, 0.0) >= JAM_STILL_S and not self.arrived(a)]
+        if not held:
+            return
+        reach = 2 * held[0].radius + JAM_TOUCH
+        self.no_jam = [(p, t) for p, t in self.no_jam if t > self.now]
+        spots = [rec.position for jid, rec in belief.obstacles.items() if is_jam(jid)] + [p for p, _ in self.no_jam]
+
+        def mark(mid: Vec2, ships) -> None:
+            self.n_jams += 1
+            self.stats.jams += 1
+            jid = f"{JAM_PREFIX}{self.n_jams}"
+            verts = tuple(Vec2(mid.x + JAM_R * math.cos(t), mid.y + JAM_R * math.sin(t)) for t in np.linspace(0, 2 * math.pi, 8, endpoint=False))
+            belief.observe_obstacle(ObstacleRecord(jid, verts, mid, Vec2(0.0, 0.0), self.now))
+            self.jams[jid] = self.now + JAM_S
+            spots.append(mid)
+            for s in ships:
+                self.still_s[s.id] = 0.0
+                if s.id not in self.dirty:
+                    self.dirty.append(s.id)
+
+        for a in held:
+            if self.still_s.get(a.id, 0.0) < JAM_ALONE_S:
+                continue
+            wa = Vec2(*self.wish.get(a.id, (0.0, 0.0)))
+            if wa.length_sq() < 1e-6:
+                continue
+            ua = wa.normalized()
+            ahead = a.pos + ua * JAM_AHEAD
+            if any(ahead.dist(p) < 1.0 for p in spots):
+                continue
+            if any(o is not a and (o.pos - a.pos).dot(ua) > 0.0 and o.pos.dist(ahead) < 2 * a.radius + 0.3 for o in sc.agents):
+                continue  # a ship in the way: a queue or a head-on meeting, not a rock
+            mark(ahead, [a])
+        held = [a for a in held if self.still_s.get(a.id, 0.0) >= JAM_STILL_S]
+        for i, a in enumerate(held):
+            wa = Vec2(*self.wish.get(a.id, (0.0, 0.0)))
+            if wa.length_sq() < 1e-6:
+                continue
+            for b in held[i + 1 :]:
+                d = b.pos - a.pos
+                if d.length() > reach:
+                    continue
+                wb = Vec2(*self.wish.get(b.id, (0.0, 0.0)))
+                if wb.length_sq() < 1e-6:
+                    continue
+                ua, ub = wa.normalized(), wb.normalized()
+                # opposite wishes, and each ship has the other in front of it
+                if ua.dot(ub) > -0.3 or d.dot(ua) <= 0.0 or d.dot(ub) >= 0.0:
+                    continue
+                mid = (a.pos + b.pos) * 0.5
+                if any(mid.dist(p) < 2.0 for p in spots):
+                    continue
+                mark(mid, [a, b])
 
     def churn_order(self) -> int:
         """Give one random group a new goal (a player re-clicking). Returns the group."""
@@ -861,6 +975,8 @@ class Simulation:
             v = delta.normalized() * speed
             pref[k] = (v.x, v.y)
             has_target[k] = True
+        for k, agent in enumerate(agents):
+            self.wish[agent.id] = (float(pref[k, 0]), float(pref[k, 1]))
         vel = pref
         self.orca_debug = None
         if avoid:
@@ -1073,7 +1189,7 @@ class Simulation:
         if self._sight_tree is None or self._sight_tree[0] != key:
             from swarmpathfinding.core.belief import planning_polygon
 
-            polys = [planning_polygon(rec, self.now) for rec in b.obstacles.values() if len(rec.vertices) >= 3]
+            polys = [planning_polygon(rec, self.now) for rec in b.obstacles.values() if len(rec.vertices) >= 3 and not is_jam(rec.id)]
             self._sight_tree = (key, shapely.STRtree(polys) if polys else None)
         return self._sight_tree[1]
 

@@ -247,6 +247,7 @@ def trial_metrics(sim: Simulation, time_limit: float, wall_s: float) -> dict[str
         "replans_per_s": round(st.plans / max(sim.now, 1e-9), 3),
         "cache_hit": cache_hit,
         "orders": int(st.orders),
+        "jams": int(st.jams),
         "sim_time": round(sim.now, 3),
         "wall_s": round(wall_s, 3),
     }

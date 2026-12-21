@@ -115,6 +115,15 @@ def _continuous_grid(belief: BeliefMap, agent_radius: float, resolution: float) 
             count[y0 : y0 + mask.shape[0], x0 : x0 + mask.shape[1]] += mask
             stamps[rid] = (rec.vertices, y0, x0, mask)
     blocked = count > 0
+    # The map edge is a wall for ships (avoidance and physics keep them inside):
+    # cells whose centre is within a ship radius of it are blocked too, or
+    # routes run along the very edge where no ship fits.
+    k = int(math.ceil(agent_radius / resolution - 0.5)) if agent_radius > 0 else 0
+    if k > 0:
+        blocked[:k, :] = True
+        blocked[-k:, :] = True
+        blocked[:, :k] = True
+        blocked[:, -k:] = True
     if not belief.freespace_unknown:
         f = max(1, int(round(1.0 / resolution)))
         unknown = np.repeat(np.repeat(belief.occupancy == UNKNOWN, f, axis=0), f, axis=1)

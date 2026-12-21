@@ -45,7 +45,7 @@ This folder is the hand-over to the game project. It describes, completely and i
 2. [02-planner-switch.md](02-planner-switch.md): when A* and when the gap graph; the final comparison numbers.
 3. [03-weighted-astar.md](03-weighted-astar.md): plan grid, search with early stops, fleet routes and their repair, shut-in check.
 4. [04-gap-graph.md](04-gap-graph.md): gaps, lazy measuring, the search, highways, traffic, local updates, concave rocks.
-5. [05-orders-and-replanning.md](05-orders-and-replanning.md): planning queue and budget, group-order route sharing, route checks, stuck and arrival rules.
+5. [05-orders-and-replanning.md](05-orders-and-replanning.md): planning queue and budget, group-order route sharing, route checks, stuck and arrival rules, jams (stuck passes marked blocked for 5 s so ships plan round them).
 6. [06-steering-and-avoidance.md](06-steering-and-avoidance.md): portal steering and the funnel, wished velocity, slowing near rocks, rollout avoidance.
 7. [07-chassis.md](07-chassis.md): omni and car models, parameters.
 8. [08-godot-architecture.md](08-godot-architecture.md): what goes in C# and what in C++, nodes, threading, Godot geometry calls, build order.

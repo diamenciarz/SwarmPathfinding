@@ -41,6 +41,7 @@ Belief
   - a drifting rock's velocity changed, or it was seen more than `SURPRISE = 0.3` from where its old record predicted, or it has drifted `DRIFT_BUMP = 1.5` since the last bump (so cached geometry never lags far behind), or its shape changed (a pure translation is the same shape).
 
   This rule is what keeps planner caches alive under fog. Seeing a drifting rock where the fleet expected it costs nothing.
+- **Jams.** The simulation adds short-lived planning-only records with ids starting `jam:` (file 5, 5.7). Vision, ghost forgetting and avoidance skip them.
 - **Forgetting.** If a ghost's predicted centroid lies in plain view of some ship, but the rock itself is not seen, the rock is gone (destroyed, or moved off its track): forget the record (generation + 1).
 
 ## 1.3 Vision: which rocks the fleet sees

@@ -20,6 +20,7 @@ How to tell that the rewrite behaves like the lab. Two levels: unit properties (
 | Chassis: omni acceleration limited; car cannot move sideways, turns on its circle, brakes as specified, three-point turn | `tests/test_chassis.py`, `tests/test_avoid.py::test_car_three_point_turn_backs_up` |
 | Slow near rocks: full speed far away, floor against a rock | `tests/test_slow_near_rocks.py` |
 | Group order shares routes | `tests/test_avoid.py::test_group_order_shares_routes` |
+| Jams: a head-on pair is marked and the mark expires; a queue is not a jam; a lone stuck ship marks the spot ahead; lifted spots are not marked again at once; the plan grid blocks the map border | `tests/test_jams.py` |
 | Planner switch: rocks near the line are counted; a line through the belt goes to A*, open space to the gap graph; a gap route that bends through a belt is handed to A* | `tests/test_hybrid.py` |
 
 Run the lab's tests with `uv run python -m pytest -q`.

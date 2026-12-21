@@ -44,6 +44,7 @@ Values are the recommended ones (the lab's defaults, or the benchmark setting wh
 |---|---|---|
 | `MARGIN` | 0.03 | `planners/gap_graph.py`; 4.1 |
 | `COMFORT` / `SQUEEZE` | 0.24 / 4.0 | 4.1, 4.4 |
+| `JAM_SHUT` | 1.5 (gaps at a jam narrower than this are closed) | 4.3 |
 | `BORDER_STEP` | 8.0 | 4.3 |
 | `REBUILD_S` | 1.0 | 4.5 |
 | `LOCAL_UPDATES` / `LOCAL_MAX` | on / 12 | 4.5 |
@@ -70,6 +71,13 @@ Values are the recommended ones (the lab's defaults, or the benchmark setting wh
 | `ARRIVE_EPS` | 0.5 | 5.6 |
 | `QUEUE_REACH` | 4.0 | 5.6 |
 | `PARK_SLACK` | 15.0 | 5.6 |
+| `jams` | on | 5.7 |
+| `JAM_STILL_S` | 1.0 (still time before a ship counts as held) | 5.7 |
+| `JAM_TOUCH` | 2.0 (hull gap that still counts as a head-on meeting) | 5.7 |
+| `JAM_ALONE_S` / `JAM_AHEAD` | 3.0 s / 0.8 | 5.7 |
+| `JAM_R` | 0.6 (octagon radius) | 5.7 |
+| `JAM_S` | 5.0 (jam lifetime; also how long a lifted spot stays unmarked) | 5.7 |
+| `JAM_CHECK_S` | 0.25 | 5.7 |
 
 ## Steering and avoidance
 
