@@ -4,6 +4,8 @@ uv run python -m swarmpathfinding
 
 A Python lab for **comparing pathfinding algorithms** on grids and continuous polygonal worlds, with swarms, physics, slow map edits, and fog of war.
 
+> **Building the game?** The chosen navigation stack for ship swarms (weighted A* + gap graph with a density switch, group orders, fog memory, steering, rollout avoidance, chassis), with every setting and a Godot (C# + C++) layout, is specified in **[docs/implementation/README.md](docs/implementation/README.md)**. Start there; this lab is its reference implementation.
+
 Algorithm folders still hold student markdown only. The one real planner so far is **weighted A\*** (`weighted_a_star`); D\* Lite and the rest are still to come. Phase 2 is the **package skeleton + Pygame live lab**.
 
 ## What we are measuring
