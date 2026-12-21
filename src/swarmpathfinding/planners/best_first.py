@@ -42,7 +42,9 @@ class GridBestFirst(BasePathfinder):
     # found routes with the fleet (FleetRoutes). Weighted A* only, so the
     # textbook planners keep their textbook searches.
     fleet = False
+    traffic = False  # fleet traffic bookings in pinches (weighted A*, continuous worlds)
     _stop = None
+    _toll = None
     records_trace = True  # fills Budget.record_trace requests (step-through replay)
     # Continuous worlds: unblock the start cell when inflation swallowed it. Planners
     # that share work between agents (flow fields) keep one map and step out instead.
@@ -74,6 +76,19 @@ class GridBestFirst(BasePathfinder):
         extra, self._debug = getattr(self, "_debug", {}), {}
         return extra
 
+    def _traffic_setup(self, belief: BeliefMap, grid: Any, budget: Budget | None) -> _Traffic | None:
+        me = getattr(budget, "agent_id", None)
+        if me is None:
+            return None
+        if not hasattr(self, "_booked"):
+            self._booked: dict = {}
+            self._swept = -math.inf
+        now = float(getattr(budget, "now", 0.0) or 0.0)
+        traffic = belief.derived.setdefault("cell_traffic", {})
+        held = set(_release(traffic, self._booked, me, now, self))
+        keys, lanes_of = cached_pinch_map(belief, grid)
+        return _Traffic(traffic, keys, lanes_of, me, now, held, grid, self._booked)
+
     def search(
         self,
         blocked: np.ndarray,
@@ -86,7 +101,8 @@ class GridBestFirst(BasePathfinder):
         """Cells of the route (consecutive cells may be far apart, the segments
         between them are free), expansions, and the closed mask."""
         gw, hw = self.weights(budget)
-        return best_first_search(blocked, start, goal, gw, hw, max_expansions, trace, getattr(self, "_stop", None))
+        return best_first_search(blocked, start, goal, gw, hw, max_expansions, trace, getattr(self, "_stop", None),
+                                 getattr(self, "_toll", None))
 
     def plan(
         self,
@@ -117,6 +133,7 @@ class GridBestFirst(BasePathfinder):
         extra: dict[str, Any] = {"closed": None, "cell_size": grid.cell_size, "weight": hw, "g_weight": gw}
         fleet = self.fleet and belief.kind == "continuous"
         how: dict[str, Any] = {}
+        tr = None
         if fleet:
             routes = fleet_routes(belief, self.agent_radius, self.resolution)
             routes.sync(grid.blocked)
@@ -149,15 +166,20 @@ class GridBestFirst(BasePathfinder):
                 return PathResult(path=(start,), success=False, runtime_ms=_ms(t0), extra=extra)
             index = routes.index(gkey)
             width = grid.width
+            tr = self._traffic_setup(belief, grid, budget) if self.traffic else None
+            refused: set[int] = set()  # fleet routes with a queue ahead
 
             def stop(cur: int, n: int) -> bool:
                 hit = index.get(cur) if index else None
-                if hit is not None:
+                if hit is not None and id(hit[0]) not in refused:
                     route, pos = hit
                     c = Cell(cur % width, cur // width)
                     if route[pos][1] != LINE or not grid.segment_blocked(grid.center(c), goal, 0.0, end):
-                        how["join"] = (route, pos)
-                        return True
+                        if tr is not None and tr.queue_on(route, pos, start.dist(grid.center(c))):
+                            refused.add(id(route))  # crowded ahead: find another way
+                        else:
+                            how["join"] = (route, pos)
+                            return True
                 if n == 1 or (n & (n - 1) == 0 and n >= 8) or n % LOS_EVERY == 0:
                     c = Cell(cur % width, cur // width)
                     a = start if n == 1 else grid.center(c)
@@ -167,10 +189,13 @@ class GridBestFirst(BasePathfinder):
                 return False
 
             self._stop = stop
+            if tr is not None:
+                self._toll = tr.toll
         try:
             cells, expansions, closed = self.search(blocked, s_cell, g_cell, budget, max_exp, trace)
         finally:
             self._stop = None
+            self._toll = None
         extra["closed"] = closed
         extra.update(self.debug_extra())
         if trace is not None:
@@ -197,7 +222,11 @@ class GridBestFirst(BasePathfinder):
                 route, pos = how["join"]
                 have = {c for c, _ in entries}
                 entries += [e for e in route[pos:] if e[0] not in have]
-            routes.add(gkey, entries)
+            if tr is None or not tr.jammed:
+                # met no queue: the route is the cheapest for the map, so others may follow it
+                routes.add(gkey, entries)
+            if tr is not None:
+                tr.book(entries, start)
         if len(pts) > 2 and grid.segment_blocked(start, pts[1], ignore_a=grid.cell_size * 0.25):
             # An off-centre start would clip a wall corner on the way to the next
             # cell; go via the centre of the start cell first.
@@ -292,6 +321,7 @@ class WeightedAStarPlanner(GridBestFirst):
 
     uses_weight = True
     fleet = True
+    traffic = False  # fleet traffic in pinches (see pinch_map): off, it costs 1.5-4.7x planning for little gain (docs/08)
     params = (("w", "heuristic weight", 1.0, 3.0),)
     label = "weighted A*"
     summary = (
@@ -363,6 +393,7 @@ def best_first_search(
     max_expansions: int | None,
     trace: SearchTrace | None = None,
     stop: Callable[[int, int], bool] | None = None,
+    toll: tuple | None = None,
 ) -> tuple[list[Cell] | None, int, np.ndarray]:
     """8-connected best-first search ordered by f = g_weight * g + h_weight * h
     (octile h, no corner cutting, closed cells are never reopened).
@@ -372,7 +403,10 @@ def best_first_search(
 
     `stop(cell index, expansions)`, if given, is asked about every expanded
     cell; when it says True the search ends there, with the route to that
-    cell (the caller knows how to go on from it)."""
+    cell (the caller knows how to go on from it).
+
+    `toll` = (key per flat cell or -1, booked keys, cost(cell, key, g)): extra
+    cost, added to g, of entering a cell whose key is booked (fleet traffic)."""
     h, width = blocked.shape
     flat_blocked = blocked.ravel().tolist()
     n = h * width
@@ -384,6 +418,7 @@ def best_first_search(
     t = goal.y * width + goal.x
     gx, gy = goal.x, goal.y
     k = SQRT2 - 1.0
+    tkeys, tbooked, tcost = toll if toll is not None else (None, None, None)
 
     def octile(x: int, y: int) -> float:
         dx = abs(x - gx)
@@ -428,6 +463,10 @@ def best_first_search(
             if dx and dy and (flat_blocked[cy * width + nx] or flat_blocked[ny * width + cx]):
                 continue
             ng = gc + c
+            if tkeys is not None:
+                pk = tkeys[nb]
+                if pk >= 0 and pk in tbooked:
+                    ng += tcost(nb, pk, ng)
             if ng < g[nb]:
                 g[nb] = ng
                 parent[nb] = cur
@@ -603,3 +642,155 @@ def route_cells(cells: list[Cell], width: int, blocked: np.ndarray, tail_to: Vec
             put(c.x, c.y, LINE)
             prev = c
     return out
+
+
+# ------------------------------------------------------------ fleet traffic
+
+# Weighted A* with traffic (Stan, 2026-12-21: "we consider how many ships pass
+# through a gap at a similar time; shouldn't we also do this for A*?"). The
+# gap graph books every gap a route passes. A grid has no gaps, so narrow
+# passages are found on the grid itself: a free cell whose free run across it
+# (along a row, a column or a diagonal, whichever is shortest) is narrower
+# than PINCH_W is in a pinch. Pinch cells are grouped into PINCH_BLOCK-cell
+# squares, and each square is booked like a gap: when a ship's route passes
+# it, at CRUISE. A later ship pays the time it would wait in the queue there
+# (gap_graph.gap_delay, with lanes from the pinch width), so crowds spread
+# over neighbouring passages.
+PINCH_W = 3.6  # world units of free width (after inflation): passages narrower than this are booked
+PINCH_BLOCK = 4  # cells per side of one booked square
+
+
+def _runs(free: np.ndarray) -> np.ndarray:
+    """Length of the run of free cells along axis 1 that each cell is in (0 for blocked)."""
+    h, w = free.shape
+    idx = np.broadcast_to(np.arange(w), (h, w))
+    prev = np.maximum.accumulate(np.where(free, -1, idx), axis=1)  # last blocked at or before
+    nxt = np.minimum.accumulate(np.where(free, w, idx)[:, ::-1], axis=1)[:, ::-1]  # first blocked at or after
+    return np.where(free, nxt - prev - 1, 0)
+
+
+def _sheared(a: np.ndarray, sign: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """a with row y shifted by sign*y, so diagonals become columns (padded with blocked)."""
+    h, w = a.shape
+    cols = np.arange(w)[None, :] + (np.arange(h)[:, None] * sign) + (h if sign < 0 else 0)
+    out = np.zeros((h, w + h), dtype=a.dtype)
+    rows = np.broadcast_to(np.arange(h)[:, None], (h, w))
+    out[rows, cols] = a
+    return out, rows, cols
+
+
+def pinch_map(grid: Any) -> tuple[np.ndarray, np.ndarray]:
+    """(booking key per flat cell, -1 outside pinches; lanes per flat cell)."""
+    free = ~grid.blocked
+    h, w = free.shape
+    width = np.minimum(_runs(free), _runs(free.T).T).astype(float)
+    for sign in (1, -1):
+        sh, rows, cols = _sheared(free, sign)
+        run = _runs(sh.T).T  # down the sheared columns = along a diagonal
+        width = np.minimum(width, run[rows, cols] * SQRT2)
+    width_w = width * grid.cell_size
+    pinch = free & (width_w < PINCH_W)
+    bw = (w + PINCH_BLOCK - 1) // PINCH_BLOCK
+    ys, xs = np.mgrid[0:h, 0:w]
+    keys = np.where(pinch, (ys // PINCH_BLOCK) * bw + xs // PINCH_BLOCK, -1).ravel()
+    lanes_of = (1 + (width_w / _gg().LANE).astype(int)).ravel()
+    return keys, lanes_of
+
+
+def _gg():
+    from swarmpathfinding.planners import gap_graph
+
+    return gap_graph
+
+
+def cached_pinch_map(belief: BeliefMap, grid: Any) -> tuple[list, np.ndarray]:
+    hit = belief.derived.get("pinch_map")
+    if hit is not None and (hit[0] is grid.blocked or (hit[0].shape == grid.blocked.shape and np.array_equal(hit[0], grid.blocked))):
+        return hit[1]
+    keys, lanes_of = pinch_map(grid)
+    out = (keys.tolist(), lanes_of)
+    belief.derived["pinch_map"] = (grid.blocked, out)
+    return out
+
+
+def _release(traffic: dict, booked: dict, me, now: float, owner) -> tuple:
+    """Forget this ship's earlier bookings (returned), and bookings long past."""
+    gg = _gg()
+    mine = booked.pop(me, ())
+    for key in mine:
+        due = traffic.get(key)
+        if due is not None:
+            due.pop(me, None)
+    if now - owner._swept > 2.0:
+        owner._swept = now
+        for key in list(traffic):
+            due = traffic[key]
+            for who in [w for w, t in due.items() if t < now - gg.TRAFFIC_WINDOW]:
+                del due[who]
+            if not due:
+                del traffic[key]
+    return mine
+
+
+class _Traffic:
+    """One weighted A* search's view of fleet traffic in pinches (see pinch_map)."""
+
+    def __init__(self, traffic, keys, lanes_of, me, now, held, grid, booked):
+        gg = _gg()
+        self.traffic, self.me, self.now, self.held, self.grid, self.booked = traffic, me, now, held, grid, booked
+        self.keys, self.lanes_of = keys, lanes_of
+        self.klist = keys.tolist() if not isinstance(keys, list) else keys
+        self.cs = grid.cell_size
+        self.cruise, self.headway, self.window, self.delay = gg.CRUISE, gg.HEADWAY, gg.TRAFFIC_WINDOW, gg.gap_delay
+        self.jammed = False
+        self.toll = (self.klist, traffic, self.cost)
+
+    def wait(self, key: int, lanes: int, dist: float) -> float:
+        """Distance-equivalent of the wait in pinch `key` for a ship there after `dist` (world units)."""
+        due = self.traffic.get(key)
+        if not due:
+            return 0.0
+        t = self.now + dist / self.cruise
+        last = t if key in self.held else t + self.headway
+        ahead = [tt for who, tt in due.items() if who != self.me and t - self.window < tt <= last]
+        d = self.delay(ahead, t, lanes) * self.cruise
+        if d > 0.0:
+            self.jammed = True
+        return d
+
+    def cost(self, cell: int, key: int, g: float) -> float:
+        return self.wait(key, int(self.lanes_of[cell]), g * self.cs) / self.cs
+
+    def queue_on(self, route: list, pos: int, dist: float) -> bool:
+        """Would a ship joining `route` at `pos`, `dist` from here, queue anywhere on it?"""
+        seen = set()
+        w = self.grid.width
+        prev = None
+        for c, _kind in route[pos:]:
+            if prev is not None:
+                dist += math.hypot(c % w - prev % w, c // w - prev // w) * self.cs
+            prev = c
+            key = self.klist[c]
+            if key >= 0 and key not in seen:
+                seen.add(key)
+                if self.wait(key, int(self.lanes_of[c]), dist) > 0.0:
+                    return True
+        return False
+
+    def book(self, entries: list, start: Vec2) -> None:
+        """Tell the fleet when this ship gets to each pinch on its route (distance at CRUISE)."""
+        w = self.grid.width
+        keys = []
+        dist = 0.0
+        prev = None
+        for c, _kind in entries:
+            if prev is None:
+                dist = start.dist(self.grid.center(Cell(c % w, c // w)))
+            else:
+                dist += math.hypot(c % w - prev % w, c // w - prev // w) * self.cs
+            prev = c
+            key = self.klist[c]
+            if key >= 0 and key not in keys:
+                self.traffic.setdefault(key, {})[self.me] = self.now + dist / self.cruise
+                keys.append(key)
+        self.booked[self.me] = keys
