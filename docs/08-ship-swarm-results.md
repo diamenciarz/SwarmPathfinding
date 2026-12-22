@@ -663,3 +663,34 @@ Totals over the 48 runs per planner:
 - The gap graph and hybrid gain too, but less on the lane map (114 and 108). The gap graph still finds a way past a jam more often (it sees narrow passes A*'s inflated grid treats as shut), so ships re-enter the pass. Raising `JAM_SHUT` or growing jams for the gap graph is the next thing to try if the gap graph is used in crowded lanes.
 
 **Recommendation update for the rewrite:** jams on, for every planner. With jams, weighted A* is now the best on both counts that matter to Stan: fewest stuck ships (1911 of 1920) and cheapest planning (17.6 s over the batch, gap graph 23.0, hybrid 17.8). The density switch (hybrid) is no longer needed for cost; keep the gap graph only where its 10-20% shorter cave routes matter.
+
+## Why the last ships got stuck (2026-12-22)
+
+Stan's ask: find out why the ships still missing after jams (9 of 1920 with weighted A*) get stuck. Runs were continued past the 75 s limit to 150-200 s, to tell *stuck* ships from *late* ones, and more seeds were added: jams had been tuned on seeds 1-3, and seeds 4-8 turned out worse (71 of 3200 late, 12 of them stuck).
+
+**The 9 ships.** 7 were late, home 0-30 s after the limit, mostly after losing 20-50 s at one spot. 2 were stuck for good (asteroids, 1 group, still, seed 2).
+
+**Causes.** None is a planning failure: every one of these ships had a valid route.
+
+1. **Steering freezes at a bend, in a gap that is wide enough.** The rollout avoidance predicts 1.5 s of straight flight and refuses any path that hits a rock. In a bend every straight path at normal speed does, so "stop" wins every time. The 2 stuck ships stood at a gap 1.31 wide (a ship is 0.70), lone ships in the belt at a gap 1.04 wide.
+2. **The stuck detector was fooled by wobbling.** It asked for 1-3 s of standing still. After 1 s the stall rule gives a small nudge, which reset the clock, so the rescue never came: one jam in 200 s.
+3. **Crowds circle in front of a one-lane gap.** Ships of one group dodge each other at the entrance, none goes in, and as they keep moving the detector sees nothing. This cost ships 30-40 s on the lane map.
+4. **Queues longer than the arrival rule allowed.** In a dead-end cave the parked ships plug the tunnel. Ships behind them with more than 4 units of route left waited forever.
+5. **An invisible wall inside the map edge (bug).** The physics border was a line on the edge, 1 unit thick to both sides, so ships were stopped 1 unit further in than plans and avoidance believed. A ship routed between a rock and the edge could shuttle there for good.
+
+**Fixes** (spec: implementation/05, 5.6 and 5.10; `SimConfig.unstick`): judge "stuck" by getting nowhere (within 1.5 units of a spot for 3 s) instead of standing still; such a ship creeps at 1.2 units/s, so its predicted paths fit the bend; after 8 s it marks a jam; a ship circling within 4 units for 12 s marks its next route point; a stalled queue tail counts as arrived; the border walls moved outside the map.
+
+**Results** (the matrix setup, 40 ships per run, run on to 150 s; before = main after PR 48):
+
+| planner | seeds | ships | late at 75 s, before -> after | stuck at 150 s, before -> after | planning s, before -> after |
+|---|---|---|---|---|---|
+| weighted A* | 1-12 | 7680 | 72 -> 22 | 23 -> **0** | 115 -> 119 |
+| gap graph | 4-6 | 1920 | 19 -> 0 | 5 -> **0** | 44 -> 43 |
+| hybrid | 4-6 | 1920 | 29 -> 4 | 6 -> **0** | 36 -> 36 |
+
+- The wall fix alone does not help (A*, seeds 1-6: 16 stuck before, 22 after): it opens the edge strips, but ships still freeze in bends. The gain comes from the getting-nowhere rules.
+- The 22 late A* ships are all in the still or drifting dense belt (12) and the caves (10), and all are home within 100 s. In the caves many ships file into one tunnel. More jams are marked (429 against 148 over the 192 A* runs), so a ship may now take a detour where it could have waited.
+- Mean trip time is unchanged (24 s).
+- Tried and dropped: letting creeping ships pass closer to rocks (no fewer late ships, and one stuck).
+
+"0 stuck" is what these 11,520 ship trips show, not a proof. With other maps, fleet sizes or the car chassis, new cases may appear.

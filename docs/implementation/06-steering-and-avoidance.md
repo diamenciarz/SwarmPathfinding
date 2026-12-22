@@ -53,7 +53,7 @@ Before avoidance, cap each active ship's wished speed by its clearance:
 
 On the still dense belt with 4 groups this took arrivals from 23 to 91 of 120 (gap graph) and 16 to 98 (A*). Cost: about 10% longer trips on sparse maps.
 
-A ship that has got nowhere for 3 s is capped further, at `CREEP_SPEED = 1.2` (file 5, 5.8).
+A ship that has got nowhere for 3 s is capped further, at `CREEP_SPEED = 1.2` (file 5, 5.10).
 
 ## 6.6 Rollout avoidance (the recommended local layer, both chassis)
 

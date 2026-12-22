@@ -92,11 +92,15 @@ def make_space_for_world(
     static = space.static_body
     thick = 1.0
     w, h = world.width, world.height
+    # The walls lie outside the map: a Segment is `thick` to either side of its
+    # line, so a line on the edge itself put a 1-unit invisible wall inside the
+    # map, where plans and avoidance thought there was room (ships got stuck).
+    lo, x1, y1 = -thick, w + thick, h + thick
     borders = [
-        pymunk.Segment(static, (0, 0), (w, 0), thick),
-        pymunk.Segment(static, (0, 0), (0, h), thick),
-        pymunk.Segment(static, (w, 0), (w, h), thick),
-        pymunk.Segment(static, (0, h), (w, h), thick),
+        pymunk.Segment(static, (lo, lo), (x1, lo), thick),
+        pymunk.Segment(static, (lo, lo), (lo, y1), thick),
+        pymunk.Segment(static, (x1, lo), (x1, y1), thick),
+        pymunk.Segment(static, (lo, y1), (x1, y1), thick),
     ]
     for seg in borders:
         seg.friction = 0.8

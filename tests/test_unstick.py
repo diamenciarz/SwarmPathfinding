@@ -29,15 +29,15 @@ def test_wobbling_keeps_the_clock_running_and_leaving_resets_it():
     a = sim.scenario.agents[0]
     a.pos = Vec2(20.0, 20.0)
     sim.anchor.clear()
-    sim._watch_progress(a, True)
+    sim._watch_nowhere(a, True)
     sim.now += 5.0
     a.pos = Vec2(20.0 + 0.9 * simmod.CREEP_R, 20.0)
-    sim._watch_progress(a, True)
+    sim._watch_nowhere(a, True)
     assert abs(sim._nowhere_s(sim.anchor, a.id) - 5.0) < 1e-9
     a.pos = Vec2(20.0 + 1.1 * simmod.CREEP_R, 20.0)
-    sim._watch_progress(a, True)
+    sim._watch_nowhere(a, True)
     assert sim._nowhere_s(sim.anchor, a.id) == 0.0
-    sim._watch_progress(a, False)  # arrived or waiting: not a ship that gets nowhere
+    sim._watch_nowhere(a, False)  # arrived or waiting: not a ship that gets nowhere
     assert a.id not in sim.anchor
 
 
@@ -101,3 +101,18 @@ def test_two_ships_stuck_for_good_at_a_bend_get_home():
     sim = Simulation(config("asteroids", 0.12, 1, False, 2, "weighted_a_star"))
     assert sim.run(max_time=60.0)
     assert np.isfinite(max(sim.stats.arrived_at.values()))
+
+
+def test_a_ship_can_fly_right_along_the_map_edge():
+    """The edge walls lie outside the map: nothing invisible keeps a ship away
+    from room the planner counts as open."""
+    import pymunk
+
+    from swarmpathfinding.physics.bodies import make_space_for_world
+    from swarmpathfinding.worlds.continuous import ContinuousWorld
+
+    space, _ = make_space_for_world(ContinuousWorld(width=20.0, height=10.0, obstacles=[]))
+    for p in ((10.0, 0.36), (10.0, 9.64), (0.36, 5.0), (19.64, 5.0)):
+        assert space.point_query(p, 0.35, pymunk.ShapeFilter()) == []
+    for p in ((10.0, 0.3), (10.0, 9.7), (0.3, 5.0), (19.7, 5.0)):
+        assert space.point_query(p, 0.35, pymunk.ShapeFilter())

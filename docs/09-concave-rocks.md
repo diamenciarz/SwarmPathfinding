@@ -83,7 +83,7 @@ Inside a pocket, the triangle edges crossed become portals for the existing `Por
 
 ## Fog, moving rocks, tunnels: open points
 
-- **Tunnels are discovered under fog (Stan, 2026-12-12).** Spotting an asteroid does not reveal its tunnels: ships have to look into them. The team remembers the last state it saw, even after a tunnel changes out of sight. The model this needs is described in *Fog model for tunnels* below.
+- **Tunnels are discovered under fog (Stan, 2026-12-12).** Spotting an asteroid does not reveal its tunnels: ships have to look into them. The team remembers the last state it saw, even after a tunnel changes out of sight. How it works is described in *Fog model for tunnels* below (built, see *Status*, step 3).
 - **One-lane tunnels with two-way traffic** can deadlock. The traffic queue already handles one direction. The tunnel needs a direction lock: ships wait at the mouth while the tunnel is booked the other way.
 - **Cars in dead-end tunnels** cannot turn round. They must reverse out (already supported) or the pocket mesh must flag spots too narrow to turn in. Turning-circle-aware waypoints are already on the open list.
 - **Rotation:** pockets move rigidly with drift. Spinning asteroids would need the rock-frame mesh to be rotated per query. That is cheap, but not planned, because rocks only move in straight lines.
@@ -152,3 +152,34 @@ The lab debug view gets one more layer: unknown parts of a hull hatched, the see
 - Route queries into the U, S, cave and tunnelled giant are clear of rock, and take 6-15 ms on a fresh graph.
 
 ![gap graph on caves](img/caves-map-gapgraph.png)
+
+**Step 3 done (2026-12-21): tunnels are discovered through fog.** The exact rules are in [implementation/01](implementation/01-world-and-memory.md) (1.6, what a look reveals) and [implementation/05](implementation/05-orders-and-replanning.md) (5.8, how ships search). How the built version differs from the design above:
+
+- The seen-free region is kept as a lattice of 1-unit cells fixed to the rock, not as a free-form polygon. Adding up raw vision shapes leaves hair-thin unseen slivers between sight lines, and every one of them would be a wall to the planners.
+- Unseen stretches of a rock's outside are frontiers too, so ships fly round an asteroid to look for a mouth when they know of none.
+- A ship senses the inside of a rock 2 units all round, not only in its cone.
+- It works for both planners: the believed outline is an ordinary rock to them.
+- The two halves of the tunnelled giant now share a `body`, so the tunnel between them is hidden as well.
+
+![discovering tunnels](img/tunnel-fog.png)
+
+*Caves map, seed 2, 6 s in. Hatched: inside parts nobody has seen, which count as rock. Yellow dots: proven openings into the unknown. Yellow lines: searching ships and the spot they are flying to look at.*
+
+In the lab: `--preset caves`, checkbox *Tunnels unseen until looked into*; *Show search* adds the dots and lines. To try a tunnel that changes out of sight, place a rock in it while nobody looks.
+
+Measured with 40 omni ships, rollout avoidance, 1 and 4 groups, still and drifting rocks, 120 s. "Known whole" is the old rule (`tunnel_fog=False`): spotting a rock reveals all of it. Planning is ms per frame.
+
+| map, planner (runs) | known whole: home | planning | trip | discovered: home | planning | trip |
+|---|---|---|---|---|---|---|
+| caves, weighted A* (16) | 637/640 | 0.13 | 26.6 s | **640/640** | 0.65 | 26.6 s |
+| caves, gap graph (12) | 479/480 | 0.21 | 25.5 s | **480/480** | 0.74 | 27.4 s |
+| caves, hybrid (12) | 479/480 | 0.21 | 25.5 s | **480/480** | 0.77 | 27.4 s |
+| belt with lane, weighted A* (16) | 638/640 | 0.30 | 24.0 s | 629/640 | 0.35 | 25.1 s |
+| belt with lane, gap graph (11 / 12) | 438/440 | 0.50 | 24.6 s | 475/480 | 0.72 | 26.3 s |
+| belt with lane, hybrid (11) | 439/440 | 0.42 | 23.9 s | 439/440 | 0.57 | 25.0 s |
+
+- The ships still missing on the belt with a lane under weighted A* (the runs with losses were replayed) are not searching for anything: they have a full route and wobble in one-lane gaps of the dense belt. Looking for bays leads more ships through it.
+- A look round takes 11-13 ms instead of 6 ms (40 ships, Python, every 0.1 s) while there are unseen insides nearby.
+- Fixed on the way: gap-graph ships that mill about at a big rock's corner now switch to weighted A* for a while ([implementation/05](implementation/05-orders-and-replanning.md), 5.9). On the plain belt that took arrivals from 312 to 319 of 320 for 14% more planning; on the asteroid field, where every ship got home before, it costs 45% more planning (0.23 to 0.33 s per run).
+
+Still open: a direction lock for one-lane tunnels.

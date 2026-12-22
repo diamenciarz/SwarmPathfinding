@@ -2,14 +2,14 @@
 
 Everything the planners and steering read comes from one shared memory per team (the **belief**). Nothing downstream reads ground truth. This file describes the world model, the belief, and how vision fills it.
 
-Python reference: `core/belief.py`, `sim/simulation.py` (`reveal`), `sim/visibility.py` (`sampled_in_view`), `core/convex.py`.
+Python reference: `core/belief.py`, `core/tunnels.py` (inside of concave rocks), `sim/simulation.py` (`reveal`), `sim/visibility.py` (`sampled_in_view`), `core/convex.py`.
 
 ## 1.1 Units and the world
 
 | Thing | Value in the lab | Notes for the game |
 |---|---|---|
 | Length unit | 1 "unit" | All constants below are in units. Rescale them together if a game unit is different (multiply every length by the same factor, speeds and accelerations too). |
-| Map | 96 x 64 units, axis-aligned rectangle | The map edge is a wall for avoidance and a border for the gap graph. |
+| Map | 96 x 64 units, axis-aligned rectangle | The map edge is a wall for avoidance and a border for the gap graph. Put the physics walls outside the map, so their inner face is exactly on the edge: a thick wall centred on the edge stops ships where plans still see room. |
 | Ship radius | 0.35 | One ship size. Mixed sizes would need one gap graph and one plan grid per size class (both are keyed by radius). |
 | Ship max speed | 6.0 units/s | `ChassisParams.max_speed` |
 | Frame | 1/30 s | Physics, steering and avoidance run every frame; planning is budgeted (see file 5). |
@@ -66,7 +66,7 @@ The exact alternative (clip each cone by the shadows of the rocks, then test ove
 
 - **Unknown space is open.** Both planners treat space with no remembered rock as free, and a route through unseen space is a straight line. Ships replan when they see something on their route (file 5).
 - **Shared memory.** One belief per team. One scout's sighting helps every group at once.
-- **Concave rocks under fog.** Today a sighted concave rock is known whole, tunnels included (the planned "tunnels are revealed by looking in" model is in `docs/09-concave-rocks.md`, "Fog model for tunnels", not built).
+- **Concave rocks are discovered from the outside in.** Spotting one reveals its hull only. Its bays and tunnels count as rock until a ship looks into them (1.6).
 
 ## 1.5 What to keep in the game engine
 
@@ -74,3 +74,51 @@ The exact alternative (clip each cone by the shadows of the rocks, then test ove
 - A per-belief cache keyed by generation for: the plan grid (file 3), the gap graph (file 4), the rock centres for the planner switch (file 2), the avoidance rock table (file 6).
 - Vision in C++ (GDExtension) or plain C# over arrays: it is pure arithmetic, no engine calls.
 - If the game is networked: the host (or each client for its own team) decides sightings; the belief is the only planning input, so it is what must be synchronised.
+
+## 1.6 Concave rocks: tunnels are found by looking in
+
+Stan's rule: spotting an asteroid reveals its outside, not its tunnels. Ships have to look into them, and the team remembers the last state it saw, even after a tunnel has changed out of sight.
+
+**Body.** A single concave rock, or several rocks that share a `body` id (an asteroid cut in two by a tunnel). The rocks of one body move together. Convex rocks are not bodies: they are known whole at first sight, as in 1.2.
+
+**Lattice.** Cover the body's convex hull with squares of `CELL = 1.0`, fixed to the rock (origin = the hull's centroid), so the memory drifts with it. Built once per rock shape:
+
+```
+per cell   free     the part of the cell inside the hull and outside the rock (polygon, may be empty)
+           sides    free length of each of its 4 sides
+           rim      does the hull's outline pass through it
+           points   sample points that make the cell known when seen:
+                      every 0.25 along the rock's faces, lifted 0.02 off the face
+                        (each belongs to the cell in front of the face AND the cell behind it:
+                         a face lying on a cell border must teach both)
+                      one point inside each free part, plus the 4 quarter centres that are free
+```
+
+**Memory of one body**: hull and lattice, position, velocity and time when last seen, and per cell `known` with the free part and sides **as they were when last seen**.
+
+**One look** (every 0.1 s, in the same batch as 1.3):
+
+1. The body is sighted when any of its rocks is seen, or any of its sample points. First sighting: every cell unknown.
+2. Test the sample points of cells worth testing: unknown ones, and known ones whose true free part now differs from the remembered one (compute that list only when the true shape changes). A seen point makes its cell known: copy the cell's true free part and sides.
+3. Points are tested against the vision cone, and also within `NEAR_SIGHT = 2.0` all round each ship (with the same sight-line test). A ship must notice the wall beside it, and a ship that reaches an unknown spot must learn what is there.
+4. If the body's hull is not the remembered one (part of it was destroyed), forget the memory and start again.
+
+**What the planners get.** The believed rock is
+
+    hull - (free parts of all known cells)
+
+cut into simple outlines without holes (a hole is cut open by a vertical line through it; slivers thinner than 0.02 and pieces under 0.05 square units are dropped). When every cell has been seen as it is, use the rock's true outline. Write the outlines to the belief as ordinary records, so planners, avoidance and drawing need no special case. Rules that matter:
+
+- **New ids for every new outline**: `"<body>~<revision>"`, further parts `"<body>~<revision>~<k>"`. Planner caches are keyed by rock id. Keeping the id while the outline changed made the gap graph route straight through rock.
+- **Publish at most every `PUBLISH_S = 0.25` s** per body. Each publish bumps the generation.
+- Seeing nothing new writes the same outline again, which costs nothing (1.2).
+- **Forgetting**: only when the body is gone, moved off its track by more than 0.3, or has another hull: if a point inside its believed rock then lies in plain view, forget the whole body.
+
+**Frontiers** are where the unknown can be entered:
+
+- an unknown cell beside a known one whose shared side is free for at least `OPENING = 0.2` (a proven opening), or
+- an unknown cell on the hull's rim (there may be a mouth, or just rock).
+
+How ships use them to reach a goal nobody has seen is in file 5, 5.8.
+
+Cost in the lab (Python, 40 ships on the caves map): 0.65 instead of 0.13 ms of planning per frame. In C++, store `known` as bits and replace the polygon subtraction by merging cells: planners only need the outline, and A* can take the cells directly.

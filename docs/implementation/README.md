@@ -41,11 +41,11 @@ This folder is the hand-over to the game project. It describes, completely and i
 
 ## Files
 
-1. [01-world-and-memory.md](01-world-and-memory.md): units, rocks, the shared belief, what counts as a map change, vision.
+1. [01-world-and-memory.md](01-world-and-memory.md): units, rocks, the shared belief, what counts as a map change, vision, and how tunnels are discovered through fog.
 2. [02-planner-switch.md](02-planner-switch.md): when A* and when the gap graph; the final comparison numbers.
 3. [03-weighted-astar.md](03-weighted-astar.md): plan grid, search with early stops, fleet routes and their repair, shut-in check.
 4. [04-gap-graph.md](04-gap-graph.md): gaps, lazy measuring, the search, highways, traffic, local updates, concave rocks.
-5. [05-orders-and-replanning.md](05-orders-and-replanning.md): planning queue and budget, group-order route sharing, route checks, stuck and arrival rules, jams (stuck passes marked blocked for 5 s so ships plan round them).
+5. [05-orders-and-replanning.md](05-orders-and-replanning.md): planning queue and budget, group-order route sharing, route checks, stuck and arrival rules, jams (stuck passes marked blocked for 5 s so ships plan round them), searching for goals in unseen tunnels.
 6. [06-steering-and-avoidance.md](06-steering-and-avoidance.md): portal steering and the funnel, wished velocity, slowing near rocks, rollout avoidance.
 7. [07-chassis.md](07-chassis.md): omni and car models, parameters.
 8. [08-godot-architecture.md](08-godot-architecture.md): what goes in C# and what in C++, nodes, threading, Godot geometry calls, build order.
@@ -56,7 +56,7 @@ This folder is the hand-over to the game project. It describes, completely and i
 
 - [../07-ship-swarm-architecture.md](../07-ship-swarm-architecture.md): the original design reasoning (why gaps, not corners; why rollouts). Parts of it were superseded during the build: the "next-gap table" became per-goal highways, and the search runs forward from each ship.
 - [../08-ship-swarm-results.md](../08-ship-swarm-results.md): every experiment and decision, in order, with what was tried and dropped.
-- [../09-concave-rocks.md](../09-concave-rocks.md): concave rocks, pockets and mouths; the planned fog model for tunnels (not built).
+- [../09-concave-rocks.md](../09-concave-rocks.md): concave rocks, pockets and mouths; the fog model for tunnels.
 - [../glossary.md](../glossary.md): short names.
 
 ## What was decided, in one paragraph

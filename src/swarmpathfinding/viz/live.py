@@ -16,6 +16,7 @@ from swarmpathfinding.viz.draw import (
     draw_belief_grid,
     draw_floor,
     draw_fog_raster,
+    draw_unseen,
     draw_ghosts,
     draw_goal,
     draw_grid,
@@ -268,6 +269,7 @@ class LiveApp:
             Check("fow", "Fog of war", True, section="Swarm"),
             Check("los", "Vision blocked by walls / rocks", True, section="Swarm"),
             Cycle("vision_check", "Rock sighting", ["sampled", "exact"], 0, section="Swarm", display={"sampled": "sampled (fast)", "exact": "exact"}),
+            Check("tunnel_fog", "Tunnels unseen until looked into", True, section="Swarm"),
             Cycle("avoidance", "Avoidance", list(AVOIDANCE), 0, section="Swarm", display=AVOID_LABEL),
             Slider("avoid_hz", "Avoidance updates / s", 2, 30, 10, integer=True, section="Swarm"),
             Slider("rollout_dirs", "Rollout directions", 3, 21, 9, integer=True, section="Swarm"),
@@ -347,6 +349,7 @@ class LiveApp:
             self.panel.get(key).visible = has_trace and bool(vals["show_search"])
         self.panel.get("vision_radius").enabled = vals["vision"] != "none"
         self.panel.get("vision_check").visible = not grid and bool(vals["fow"]) and bool(vals["los"])
+        self.panel.get("tunnel_fog").visible = not grid and bool(vals["fow"])
         forced = any(getattr(_planner_class(p), "forces_avoidance", False) for p in self._pane_planners(vals["planner"]))
         self.panel.get("avoidance").enabled = not forced
         self.panel.get("show_orca").visible = forced or vals["avoidance"] != "none"
@@ -670,6 +673,7 @@ class LiveApp:
             draw_floor(surface, camera, world)
             draw_fog_raster(surface, camera, sc.belief, sim.visible)
             draw_remembered(surface, camera, remembered)
+            draw_unseen(surface, camera, sim, frontiers=bool(vals["show_search"]))
             draw_visible_truth(surface, camera, world, sim.union)
             draw_ghosts(surface, camera, [g for g in sc.belief.ghost_obstacles(sim.now) if g.id in ghost_ids], now=sim.now)
         else:

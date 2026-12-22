@@ -14,6 +14,12 @@ Values are the recommended ones (the lab's defaults, or the benchmark setting wh
 | Vision cone radius / half-angle | 10 / 40° | 1.3 |
 | `VISION_EVERY_S` | 0.1 | `sim/simulation.py`; 1.3 |
 | `SAMPLE_SPACING` / `SAMPLE_LIFT` / seen reach | 0.5 / 0.02 / 0.05 | `sim/visibility.py`; 1.3 |
+| `tunnel_fog` | on (off: spotting a concave rock reveals all of it) | `sim/simulation.py`; 1.6 |
+| `CELL` (tunnel memory lattice) | 1.0 | `core/tunnels.py`; 1.6 |
+| `POINT_STEP` / `POINT_LIFT` | 0.25 / 0.02 | 1.6 |
+| `PUBLISH_S` | 0.25 | 1.6 |
+| `OPENING` / `TINY` / `CLEAN` | 0.2 / 0.05 / 0.01 | 1.6 |
+| `NEAR_SIGHT` | 2.0 | `sim/simulation.py`; 1.6 |
 
 ## Planner switch
 
@@ -55,6 +61,7 @@ Values are the recommended ones (the lab's defaults, or the benchmark setting wh
 | `JOIN_SLACK` | 0.1 | 4.6 |
 | Horizon (straight-line range) | infinite | 4.6 |
 | Traffic | on | 4.8 |
+| `WALL_REACH` | 1.0 | 4.9 |
 | `POCKET_MIN_AREA` / `SLIVER` | 0.05 / 0.8 | 4.2, 4.10 |
 | Goal key rounding | 0.5 | 4.6 |
 | Goal fields kept across rebuilds | 32 | 4.7 |
@@ -78,10 +85,15 @@ Values are the recommended ones (the lab's defaults, or the benchmark setting wh
 | `JAM_R` | 0.6 (octagon radius) | 5.7 |
 | `JAM_S` | 5.0 (jam lifetime; also how long a lifted spot stays unmarked) | 5.7 |
 | `JAM_CHECK_S` | 0.25 | 5.7 |
-| `unstick` | on | 5.8 |
-| `CREEP_R` / `CREEP_S` / `CREEP_SPEED` | 1.5 / 3.0 s / 1.2 | 5.8 |
-| `JAM_CREEP_S` | 8.0 s | 5.8 |
-| `MILL_R` / `MILL_S` | 4.0 / 12.0 s | 5.8 |
+| `ENTER_R` | 1.75 | 5.8 |
+| `EXPLORE_S` | 0.3 | 5.8 |
+| `REST_WEIGHT` / `RIM_COST` | 1.5 / 12.0 | 5.8 |
+| Frontier left alone | 5 s, for good after 3 tries (until the body's memory changes) | `core/tunnels.py`; 5.8 |
+| `NO_NEARER_S` / `GRID_S` | 3.0 / 15.0 | 5.9 |
+| `unstick` | on | 5.10 |
+| `CREEP_R` / `CREEP_S` / `CREEP_SPEED` | 1.5 / 3.0 s / 1.2 | 5.10 |
+| `JAM_CREEP_S` | 8.0 s | 5.10 |
+| `MILL_R` / `MILL_S` | 4.0 / 12.0 s | 5.10 |
 
 ## Steering and avoidance
 
