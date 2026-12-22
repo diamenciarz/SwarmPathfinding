@@ -21,15 +21,13 @@ Values are the recommended ones (the lab's defaults, or the benchmark setting wh
 | `OPENING` / `TINY` / `CLEAN` | 0.2 / 0.05 / 0.01 | 1.6 |
 | `NEAR_SIGHT` | 2.0 | `sim/simulation.py`; 1.6 |
 
-## Planner switch
+## Planner switch (optional)
 
 | Setting | Value | Where |
 |---|---|---|
 | `DENSITY_R` (radius counted round each sample) | 5.0 | `planners/hybrid.py`; file 2 |
 | `DENSITY_STEP` (sample spacing) | 2.0 | file 2 |
 | `DENSE` (rocks per 100 square units) | 8.0 | file 2 |
-| `ROUTE_CHECK` (also judge the gap route) | on | file 2 |
-| `DENSE_MEMORY_S` / `DENSE_CELL` | 10.0 / 8.0 | file 2 |
 
 ## Weighted A*
 
@@ -44,7 +42,7 @@ Values are the recommended ones (the lab's defaults, or the benchmark setting wh
 | Fleet route `REACH` (repair zone) | 2 cells | 3.3 |
 | Traffic | off | 3.4 |
 
-## Gap graph
+## Gap graph (optional)
 
 | Setting | Value | Where |
 |---|---|---|
@@ -83,7 +81,9 @@ Values are the recommended ones (the lab's defaults, or the benchmark setting wh
 | `JAM_TOUCH` | 2.0 (hull gap that still counts as a head-on meeting) | 5.7 |
 | `JAM_ALONE_S` / `JAM_AHEAD` | 3.0 s / 0.8 | 5.7 |
 | `JAM_R` | 0.6 (octagon radius) | 5.7 |
-| `JAM_S` | 5.0 (jam lifetime; also how long a lifted spot stays unmarked) | 5.7 |
+| `JAM_S` | 5.0 (first jam's lifetime; also how long a lifted spot stays unmarked) | 5.7 |
+| `JAM_AGAIN` / `JAM_MEMORY_S` / `JAM_MAX` | 4.0 / 60.0 s / 8.0 (a pass that jams again: 5, 20, 40 s) | 5.7 |
+| `BACK_UP_S` | 2.5 s (cars) | 5.5 |
 | `JAM_CHECK_S` | 0.25 | 5.7 |
 | `ENTER_R` | 1.75 | 5.8 |
 | `EXPLORE_S` | 0.3 | 5.8 |

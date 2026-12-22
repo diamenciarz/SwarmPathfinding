@@ -253,6 +253,13 @@ class CarChassis(Chassis):
                 return steer, target, a
         if want_speed < 1e-3:
             target, steer_cmd = 0.0, steer
+            if state is not None and state.get("gear", 1) == -1:
+                # Told to stop during a three-point turn: its clock runs on.
+                # Without that, a car whose every way back was blocked stayed
+                # in reverse, never tried a way forward, and froze.
+                state["rev_t"] = state.get("rev_t", 0.0) + dt
+                if state["rev_t"] > p.rev_max_s:
+                    state["gear"] = 1
         else:
             alpha = _wrap(math.atan2(wy, wx) - heading)
             # pure pursuit towards a point `look` ahead in the wanted direction

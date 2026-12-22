@@ -10,7 +10,7 @@ A suggested layout for the rewrite. The algorithms are engine-independent; this 
 | Belief (records, generation), planning queue and budget, route checks, route sharing on orders | C# | Bookkeeping, per-ship state |
 | Vision (sampled sighting check) | C++ | Batch arithmetic over all ships and rock edges every 0.1 s |
 | Plan grid + weighted A* + fleet routes | C++ (or C#) | Tight loops over flat arrays |
-| Gap graph (shapes, Delaunay, local updates, gap measuring, search, highways, traffic) | C++ | Geometry-heavy; this is where Python spent its time |
+| Gap graph, if you build it (shapes, Delaunay, local updates, gap measuring, search, highways, traffic) | C++ | Geometry-heavy; this is where Python spent its time |
 | Funnel + portal slots | C# or C++ | Cheap (0.1 ms for 20 portals in Python) |
 | Rollout avoidance | C++ | ~20 candidates x 15 steps x nearby rocks and ships, for every ship, 10 times a second |
 | Chassis control + physics | C# + Godot physics (or a custom integrator) | Must match the rollout model exactly |
@@ -23,15 +23,16 @@ Keep the C++ side free of Godot types in its core (plain structs and `std::vecto
 World (Node2D)
 ├── Rocks (Node2D)                  AnimatableBody2D per rock, convex CollisionPolygon2D per piece; drift velocity
 ├── Ships (Node2D)                  RigidBody2D (or PhysicsServer2D bodies) per ship, circle r = 0.35
-├── TeamBrain (Node)  one per team  owns Belief, Planner (switch), traffic, queues; ticks in _PhysicsProcess
+├── TeamBrain (Node)  one per team  owns Belief, Planner, jams, queues; ticks in _PhysicsProcess
 │     ├── Vision                    every 0.1 s: sightings -> Belief.Observe / Forget
 │     ├── RouteChecker              staggered, every 1.0 s per ship
+│     ├── JamWatch                  every 0.25 s: jams (5.7) and getting-nowhere clocks (5.10) -> Belief
 │     ├── PlanQueue                 FIFO + 8 ms budget per frame + group-order route sharing
 │     └── Steering                  per ship per frame: route -> wish -> slow near rocks -> rollouts (10 Hz, staggered)
 └── DebugDraw (Node2D)              optional overlays (8.5)
 ```
 
-Per physics frame (30 Hz in the lab), in this order: move (chassis forces from last frame's chosen velocities) -> physics step -> vision (if due) -> route checks -> planning within budget -> steering and avoidance for the next frame. See file 5, section 5.2.
+Per physics frame (30 Hz in the lab), in this order: move (chassis forces from last frame's chosen velocities) -> physics step -> vision (if due) -> jam checks (if due) -> route checks -> planning within budget -> steering and avoidance for the next frame. See file 5, section 5.2.
 
 ## 8.3 Threading
 
@@ -63,9 +64,13 @@ The lab's views were what made the tuning possible. In order of usefulness:
 
 ## 8.6 Order of work for the rewrite
 
-1. Belief + vision + rocks (file 1); test against the lab's sighting tests.
-2. Chassis + physics (file 7); test the rollout model against the step model.
-3. Plan grid + weighted A* + fleet routes (file 3) with portal-free waypoint steering (file 6.2-6.3) and rollouts (6.5-6.6). This alone is a complete, shippable navigation stack.
-4. Gap graph (file 4) with portal steering (6.1), then traffic, highways, local updates, pockets.
-5. Planner switch (file 2) and group-order sharing (file 5).
-6. Port the verification scenarios (file 9) and compare numbers.
+Steps 1-6 are the complete recommended stack. Each step can be tested before the next (file 9).
+
+1. Belief + vision + rocks (file 1, without 1.6); test against the lab's sighting tests.
+2. Chassis + physics (file 7), omni first, then car; test the rollout model against the step model. Physics walls go outside the map edge.
+3. Plan grid + weighted A* + fleet routes (file 3), waypoint steering (6.2-6.3), slow near rocks and rollouts (6.4-6.6). Ships now fly.
+4. Orders (5.1-5.6): planning queue and budget, route sharing on group orders, route checks, arrival and queue rules.
+5. **Never stuck** (5.7 and 5.10): jams, longer closing of passes that jam again, creeping, the circling clock. Do not skip this: without it, ships do get stuck. Test with the crowded belt, 4 groups.
+6. Tunnels under fog (1.6, 5.8), if the game has asteroids with bays or tunnels.
+7. Port the verification scenarios (file 9) and compare numbers.
+8. Optional, later: gap graph (file 4) with portal steering (6.1), highways, traffic, local updates, pockets, and the no-progress rule (5.9); then the planner switch (file 2).

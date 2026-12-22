@@ -87,6 +87,12 @@ JAM_S = 5.0
 JAM_ALONE_S = 3.0
 JAM_AHEAD = 0.8  # ... centred this far ahead of the ship, along its wish
 JAM_CHECK_S = 0.25
+# A pass that jams again within JAM_MEMORY_S of its last jam there (within 1
+# unit) is closed JAM_AGAIN times longer each time, up to JAM_MAX times JAM_S:
+# otherwise two groups keep meeting in it every few seconds.
+JAM_AGAIN = 4.0
+JAM_MEMORY_S = 60.0
+JAM_MAX = 8.0
 # A stuck ship is rarely perfectly still: it wobbles, or circles in front of a
 # pass it cannot enter, and every nudge resets a "held still" clock. So being
 # stuck is also judged by getting nowhere: a ship that wants to move but stays
@@ -101,6 +107,9 @@ CREEP_SPEED = 1.2
 JAM_CREEP_S = 8.0
 MILL_R = 4.0
 MILL_S = 12.0
+# A stuck car backs up only once it has got nowhere for this long: backing up
+# after every short stop threw it out of the bend it was working through.
+BACK_UP_S = 2.5
 VISION_EVERY_S = 0.1  # polygon worlds under fog: how often the swarm looks around  # how often an agent without a path tries again
 NO_NEARER_S = 3.0  # gap routes: no progress for this long, and the ship plans with weighted A* instead
 GRID_S = 15.0  # ... for this long
@@ -283,6 +292,7 @@ class Simulation:
         self._rescue: Any = None  # the weighted A* planner for that
         self._nearest: dict[int, tuple] = {}  # ship -> (goal, shortest way left so far, when)
         self.jams: dict[str, float] = {}  # jam id -> time it expires
+        self.jam_spots: list = []  # (spot, when) of every jam marked in the last JAM_MEMORY_S
         self.no_jam: list = []  # (spot, until): jams lifted because they closed the only way somewhere
         self.next_jam_check = 0.0
         self.n_jams = 0
@@ -346,6 +356,7 @@ class Simulation:
         self.on_grid = {}
         self.jams = {}
         self.no_jam = []
+        self.jam_spots = []
         self.next_jam_check = 0.0
         self.n_jams = 0
         self.avoid_prev = {}
@@ -1034,7 +1045,10 @@ class Simulation:
             jid = f"{JAM_PREFIX}{self.n_jams}"
             verts = tuple(Vec2(mid.x + JAM_R * math.cos(t), mid.y + JAM_R * math.sin(t)) for t in np.linspace(0, 2 * math.pi, 8, endpoint=False))
             belief.observe_obstacle(ObstacleRecord(jid, verts, mid, Vec2(0.0, 0.0), self.now))
-            self.jams[jid] = self.now + JAM_S
+            self.jam_spots = [(p, at) for p, at in self.jam_spots if self.now - at < JAM_MEMORY_S]
+            again = sum(1 for p, _ in self.jam_spots if p.dist(mid) < 1.0) if self.config.unstick else 0
+            self.jam_spots.append((mid, self.now))
+            self.jams[jid] = self.now + JAM_S * min(JAM_AGAIN**again, JAM_MAX)
             spots.append(mid)
             for s in ships:
                 self.still_s[s.id] = 0.0
@@ -1356,7 +1370,8 @@ class Simulation:
             if t >= STUCK_S:
                 if agent.id not in self.dirty:
                     self.dirty.append(agent.id)
-                self.chassis.unstick(self.chassis_state.setdefault(agent.id, {}))
+                if agent.id not in self.anchor or self._nowhere_s(self.anchor, agent.id) >= BACK_UP_S:
+                    self.chassis.unstick(self.chassis_state.setdefault(agent.id, {}))
                 t = 0.0
             self.stuck_s[agent.id] = t
         else:

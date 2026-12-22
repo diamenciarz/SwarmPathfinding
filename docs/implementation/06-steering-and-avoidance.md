@@ -79,7 +79,7 @@ collide  = 4 + 6 * (1 - first_hit_step / 15) if any step has clearance < 0, else
 cost     = -progress + 0.15 * stray + 1.5 * crowd + collide + 0.1 * |candidate - previous choice| / max_speed
 ```
 
-**Unfreeze** (narrow bending tunnels): if a ship has stood still for `STALL_S = 1.0` s while wanting to move and the best candidate is "stop", take instead the moving candidate it could still stop from before its first hit (`first_hit_time > speed / brake + stop_time + 0.4`), cheapest after removing its collision penalty. Only stalled ships get this (applied to all ships it pushed some into rocks in open fields).
+**Unfreeze** (narrow bending tunnels): if a ship has stood still for `STALL_S = 1.0` s while wanting to move and the best candidate is "stop", take instead the moving candidate it could still stop from before its first hit (`first_hit_time > speed / brake + stop_time + 0.4`), cheapest after removing its collision penalty. Only stalled ships get this, and creeping ones (nowhere for 3 s, file 5, 5.10), which count as stalled (applied to all ships it pushed some into rocks in open fields).
 
 Cost in Python: ~1 ms per ship per update (vectorised over all ships it is much less per ship). In C++ it is ~20 candidates x 15 steps x a handful of nearby rocks per ship: microseconds.
 

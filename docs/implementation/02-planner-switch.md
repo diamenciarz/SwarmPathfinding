@@ -1,6 +1,6 @@
 # 2. Planner switch ("hybrid"): A* in dense fields, the gap graph elsewhere
 
-Neither planner is simply better (file 3, file 4). The switch picks one **per plan, per ship**, by how crowded with rocks the way to the goal is.
+**Optional.** Weighted A* alone (file 3) is the recommended first version; 2.4 says why. This file is for adding the gap graph (file 4) later. Neither planner is cheaper everywhere, so the switch picks one **per plan, per ship**, by how crowded with rocks the way to the goal is.
 
 Python reference: `planners/hybrid.py`; results in `docs/08-ship-swarm-results.md`, sections "Hybrid" and "Final check before the rewrite".
 
@@ -52,6 +52,8 @@ Matrix: 4 maps x 1 or 4 groups x still or drifting rocks, 40 omni ships, fog, co
 | caves | 4 | still | 0.13 | 0.13 | 0.13 | 0% | 120 / 118 / 118 | 27.7 / 25.1 / 25.1 |
 | caves | 4 | drifting | 0.19 | 0.22 | 0.22 | 0% | 120 / 120 / 120 | 29.0 / 27.1 / 27.1 |
 
+These numbers are from before jams and the getting-nowhere rules. They show how the planners' **costs** compare; the arrivals to aim for in the port are in file 9.
+
 Totals over the 48 runs: planning 18.5 s (A*), 25.1 s (gap graph), 19.8 s (hybrid); arrived 1868 / 1868 / 1866 of 1920.
 
 What it says:
@@ -63,6 +65,6 @@ What it says:
 
 ## 2.4 If you only build one planner
 
-**With jams on (file 5, 5.7; measured after this table), weighted A* is the best single planner on both counts:** 1911 of 1920 ships home (gap graph 1894, hybrid 1902) and the least planning (17.6 s over the batch; gap graph 23.0, hybrid 17.8). The table above is without jams. Full jam results: docs/08, section "Jams". With the getting-nowhere rules (file 5, 5.10) no planner leaves a ship stuck: docs/08, "Why the last ships got stuck".
+**With jams on (file 5, 5.7; measured after this table), weighted A* is the best single planner on both counts:** 1911 of 1920 ships home (gap graph 1894, hybrid 1902) and the least planning (17.6 s over the batch; gap graph 23.0, hybrid 17.8). The table above is without jams. Full jam results: docs/08, section "Jams". With the getting-nowhere rules (file 5, 5.10) no planner left a ship stuck, omni or car: file 9, 9.2, and docs/08, "Why the last ships got stuck".
 
 Build weighted A* with fleet routes (file 3): summed over every scenario it is the cheapest single planner, it is simpler, and it handles any rock shape. Add the gap graph (file 4) when the game needs exact gap widths for crowd spreading, shorter routes in caves, or cheaper planning in large sparse fields, and then switch between them with this rule.

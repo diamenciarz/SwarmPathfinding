@@ -1,6 +1,6 @@
 # 4. The gap graph
 
-The planner for sparse space and caves. A route is a list of **gaps** between rocks to pass through, not a list of corners. It is cheap in open fields (few rocks, so few gaps), gives exact widths for crowd traffic, and leads into bays and down tunnels of concave rocks.
+**Optional** (see file 2, 2.4). The planner for sparse space and caves. A route is a list of **gaps** between rocks to pass through, not a list of corners. It is cheap in open fields (few rocks, so few gaps), gives exact widths for crowd traffic, and leads into bays and down tunnels of concave rocks.
 
 Python reference: `planners/gap_graph.py` (all of it), `sim/portal.py` (`_threads`).
 

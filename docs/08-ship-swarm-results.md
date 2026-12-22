@@ -694,3 +694,45 @@ Stan's ask: find out why the ships still missing after jams (9 of 1920 with weig
 - Tried and dropped: letting creeping ships pass closer to rocks (no fewer late ships, and one stuck).
 
 "0 stuck" is what these 11,520 ship trips show, not a proof. With other maps, fleet sizes or the car chassis, new cases may appear.
+
+## Car ships (2026-12-22)
+
+Stan asked whether the fixes above are needed for car ships too. They already ran for cars, but had only been tested with omni ships. Run on the same maps, a few cars still got stuck in the crowded still belt.
+
+**Causes found.**
+
+1. **Frozen in reverse.** A car told to stop in the middle of a three-point turn stayed in reverse gear. If every way back was blocked, avoidance said stop again, and it never tried a way forward.
+2. **Backing up too soon.** The stuck rule backed a car up after 1 s of standing still, which threw it out of the bend it was working through.
+3. **The same pass jams again.** Two groups met again in a pass as soon as its 5 s closing ended.
+
+**Fixes.** The reverse clock keeps running while the car is told to stop; a car backs up only after getting nowhere for 2.5 s; a pass that jams again stays closed for 20 s, then 40 s (spec: implementation/05, 5.5 and 5.7; implementation/07, 7.3).
+
+**Each fix on its own** (weighted A*, 40 cars, 4 groups, belt, 12 still seeds + 4 drifting, 640 cars; run on to 240 s):
+
+| variant | late at 75 s | stuck at 240 s |
+|---|---|---|
+| before | 73 | 1 |
+| longer closing | 58 | 2 |
+| later backing up | 74 | 1 |
+| longer closing + reverse fix | 78 | 0 |
+| **all three (kept)** | **43** | **0** |
+| 0.1 more room in plans | 120 | 0 |
+| all three + room + looser head-on test | 106 | 0 |
+| all three + looser head-on test | 71 | 0 |
+
+**On 16 belt maps not used for tuning** (seeds 13-24 still, 5-8 drifting, 640 cars each):
+
+| planner | late at 75 s, before -> after | stuck at 240 s, before -> after |
+|---|---|---|
+| weighted A* | 98 -> 63 | 2 -> **0** |
+| gap graph | 66 -> 45 | 0 -> 0 |
+| hybrid | (not run) -> 63 | (not run) -> 0 |
+
+- On all four maps (seeds 7-9, 1920 cars, weighted A*, 300 s): late 61 -> 56, stuck 0 -> 0. The gain is in the crowded belt.
+- On the full matrix (seeds 1-3, all three planners): all 5760 cars home by 240 s, 56 of them after 75 s.
+- **Omni ships** on the same 16 belt maps: late 4 -> 4 with weighted A* and 6 -> 6 with the gap graph, nobody stuck.
+- "Late" is noisy: small changes move single runs by 10 ships or more. The stuck count is the number to trust, and it is small to begin with, so the evidence for the reverse fix is mostly the freeze seen in replays.
+- Cars stay slower than omni ships in the crowded still belt (trips 46 s against 35 s). They cannot sidestep.
+- **Tried and dropped:** extra room looked best on the first ten runs (26 late against 44), and was worst on the wider set. All cars then queue for the same few wide passes.
+
+The omni and car target numbers for the rewrite are in implementation/09, 9.3.

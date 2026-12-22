@@ -18,7 +18,7 @@ Python reference: `physics/chassis.py`, `physics/bodies.py`.
 | `grip` | 14.0 units/s² | car: sideways acceleration the tyres give before sliding |
 | `min_turn_speed` | 1.5 | car: creep speed while turning round |
 | `reverse_speed` | 2.0 | car |
-| `reverse_s` | 0.8 s | car: back-up after being stuck |
+| `reverse_s` | 0.8 s | car: back-up after being stuck (when: file 5, 5.5) |
 | `allow_reverse` | true | car: three-point turns |
 | `rev_on` / `rev_off` / `rev_max_s` | 2.0 rad / 0.9 rad / 1.5 s | car: three-point turn thresholds |
 
@@ -45,7 +45,8 @@ Per step, with heading θ, forward speed `fwd = v . h`, lateral `lat = v . n`:
 1. **Three-point turn** (if `allow_reverse` and the wish is non-zero): `alpha` = wish angle - θ (wrapped).
    - In gear +1: if `|alpha| > rev_on` and `fwd < min_turn_speed + 0.5`: switch to gear -1, `rev_t = 0`.
    - In gear -1: `rev_t += dt`; back to +1 if `|alpha| < rev_off` or `rev_t > rev_max_s`.
-   - In gear -1: steer command `-sign(alpha) * max_steer` (full lock, so backing up swings the nose towards the wish), target speed `-min(reverse_speed, max(wish speed, 1))`, `a = clamp((target - fwd) / response, -max_brake, max_accel)`.
+   - With a zero wish in gear -1 (avoidance says stop), `rev_t` keeps counting and the gear returns to +1 after `rev_max_s`. Without this a car whose every way back was blocked stayed in reverse, never tried a way forward, and froze for good.
+   - In gear -1 with a non-zero wish: steer command `-sign(alpha) * max_steer` (full lock, so backing up swings the nose towards the wish), target speed `-min(reverse_speed, max(wish speed, 1))`, `a = clamp((target - fwd) / response, -max_brake, max_accel)`.
 2. **Forward driving** (pure pursuit):
    - `look = max(1, |fwd| * 0.5)`; steer command `atan2(2 * wheelbase * sin(alpha), look)`, clamped to ±max_steer.
    - target speed = `wish speed * max(0, cos alpha)`; if `|alpha| > 0.5`, at least `min(wish speed, min_turn_speed)` (keep rolling so it can turn).
