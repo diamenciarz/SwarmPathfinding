@@ -21,6 +21,7 @@ How to tell that the rewrite behaves like the lab. Two levels: unit properties (
 | Slow near rocks: full speed far away, floor against a rock | `tests/test_slow_near_rocks.py` |
 | Group order shares routes | `tests/test_avoid.py::test_group_order_shares_routes` |
 | Jams: a head-on pair is marked and the mark expires; a queue is not a jam; a lone stuck ship marks the spot ahead; lifted spots are not marked again at once; the plan grid blocks the map border | `tests/test_jams.py` |
+| Getting nowhere: wobbling does not reset the clock; a creeping or circling ship marks a jam; a stalled queue tail has arrived; a known stuck pair gets home | `tests/test_unstick.py` |
 | Tunnels: spotting a rock from behind reveals only its hull; looking in reveals only what is in sight; ships find goals in unseen bays, dead-end tunnels and through-tunnels with both planners; a ship that starts in a bay finds the way out; a goal in solid rock ends the search; a tunnel that fell in is remembered as open until it is looked at again | `tests/test_tunnel_fog.py` |
 | Planner switch: rocks near the line are counted; a line through the belt goes to A*, open space to the gap graph; a gap route that bends through a belt is handed to A* | `tests/test_hybrid.py` |
 

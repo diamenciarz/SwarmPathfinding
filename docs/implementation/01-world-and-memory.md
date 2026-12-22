@@ -9,7 +9,7 @@ Python reference: `core/belief.py`, `core/tunnels.py` (inside of concave rocks),
 | Thing | Value in the lab | Notes for the game |
 |---|---|---|
 | Length unit | 1 "unit" | All constants below are in units. Rescale them together if a game unit is different (multiply every length by the same factor, speeds and accelerations too). |
-| Map | 96 x 64 units, axis-aligned rectangle | The map edge is a wall for avoidance and a border for the gap graph. |
+| Map | 96 x 64 units, axis-aligned rectangle | The map edge is a wall for avoidance and a border for the gap graph. Put the physics walls outside the map, so their inner face is exactly on the edge: a thick wall centred on the edge stops ships where plans still see room. |
 | Ship radius | 0.35 | One ship size. Mixed sizes would need one gap graph and one plan grid per size class (both are keyed by radius). |
 | Ship max speed | 6.0 units/s | `ChassisParams.max_speed` |
 | Frame | 1/30 s | Physics, steering and avoidance run every frame; planning is budgeted (see file 5). |

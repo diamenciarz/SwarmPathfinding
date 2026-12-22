@@ -76,6 +76,7 @@ With the planner switch (file 2), each route is checked by the rule of the plann
 ## 5.6 Arrival and parking
 
 - A ship arrives when within `ARRIVE_EPS` of its goal, or when its body covers the goal point, or (crowds) when it touches a ship already parked at the same goal and has at most `QUEUE_REACH = 4.0` of route left (the usual RTS "bump an arrived unit" rule; in a tunnel the queue bends round corners).
+- **Stalled queue tail**: a queue can fill a dead-end tunnel for longer than `QUEUE_REACH`, and its tail can never get nearer. A ship that touches a parked ship of the same goal and has got nowhere for `CREEP_S` (5.10) also arrives, if its route left is at most `QUEUE_REACH + 2 * radius * (ships parked at that goal)`.
 - A parked ship stays parked when the map changes, unless pushed more than `PARK_SLACK` farther away.
 
 ## 5.7 Jams (stuck passes are marked blocked for a few seconds)
@@ -130,7 +131,21 @@ A gap route says which gaps to pass, not how to round a rock inside a triangle. 
 
 So, for ships on a gap route: remember the shortest way left so far. If it has not shrunk by 0.5 for `NO_NEARER_S = 3.0` s, the ship plans with weighted A* for `GRID_S = 15` s. (Start over when the goal changes or the way left grows by more than 15.)
 
-## 5.10 Engine notes
+## 5.10 Ships that get nowhere
+
+A stuck ship is rarely perfectly still. It wobbles against a corner, or circles in front of a pass it cannot enter. Each nudge resets the still time, so the rules of 5.7 never fire for it. So also measure *getting nowhere*, which wobbling cannot reset. Every ship that wants to move keeps two anchors, each a spot and the time it was set. An anchor is moved to the ship (and its clock restarted) only when the ship is farther from it than its radius. Both are dropped when the ship stops wanting to move or marks a jam.
+
+| Clock | Radius | After | Do |
+|---|---|---|---|
+| `anchor` | `CREEP_R = 1.5` | `CREEP_S = 3.0` s | **Creep** until the ship leaves the circle: cap its wished speed (after 6.5) at `CREEP_SPEED = 1.2`, and treat it as stalled in the rollout (6.6). |
+| `anchor` | `CREEP_R` | `JAM_CREEP_S = 8.0` s | Mark a jam ahead of it, exactly like the lone ship of 5.7 (including "not if a ship is in front"). |
+| `mill` | `MILL_R = 4.0` | `MILL_S = 12.0` s | Mark a jam at the next route point (0.8 ahead if that point is nearer than 0.8 or farther than 4.0), whoever is in the way. |
+
+Why creeping works: the rollout predicts 1.5 s of straight flight and refuses any path that hits a rock. At 2 to 6 units/s every straight path out of a tight bend hits something, so "stop" wins forever, although the gap is wide enough. At 1.2 units/s the predicted path is short enough to fit the bend.
+
+These clocks need rock-aware avoidance (6.6). Setting: `unstick` (on). Measured: docs/08, "Why the last ships got stuck".
+
+## 5.11 Engine notes
 
 - Keep the queue and budget in the game's main loop (C#). Planning itself (A*, gap search) can run on a worker thread per frame if the belief caches are read-only during the step; the lab does everything on one thread.
 - Stagger everything that is per-ship and periodic (route checks, avoidance, sight checks) by `frac(id * 0.618034)` so the cost spreads over frames.

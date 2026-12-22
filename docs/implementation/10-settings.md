@@ -90,6 +90,10 @@ Values are the recommended ones (the lab's defaults, or the benchmark setting wh
 | `REST_WEIGHT` / `RIM_COST` | 1.5 / 12.0 | 5.8 |
 | Frontier left alone | 5 s, for good after 3 tries (until the body's memory changes) | `core/tunnels.py`; 5.8 |
 | `NO_NEARER_S` / `GRID_S` | 3.0 / 15.0 | 5.9 |
+| `unstick` | on | 5.10 |
+| `CREEP_R` / `CREEP_S` / `CREEP_SPEED` | 1.5 / 3.0 s / 1.2 | 5.10 |
+| `JAM_CREEP_S` | 8.0 s | 5.10 |
+| `MILL_R` / `MILL_S` | 4.0 / 12.0 s | 5.10 |
 
 ## Steering and avoidance
 
