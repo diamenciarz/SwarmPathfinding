@@ -10,42 +10,44 @@ This folder is the hand-over to the game project. It describes, completely and i
 - Two ship chassis driven by forces: **omni** (thrust in any direction, keeps drifting) and **car** (heading, steering, grip, can reverse).
 - Long-range plans are a cheap intuition, replanned rarely and staggered; local avoidance does most of the work.
 
-## The answer in one picture
+## What to build
+
+**One planner is enough: weighted A\* (file 3), plus the rules that keep ships from getting stuck (file 5).** In the final tests it got as many ships home as the other two planners, with the cheapest planning, for both chassis, and it is the simplest to build. The gap graph (file 4) and the switch between the two (file 2) are optional: they can give shorter trips round big concave rocks (up to about 20%) and slightly cheaper planning in some sparse fields. Leave them out of the first version.
 
 ```
  fleet memory (belief): rock records + generation              file 1
         │  vision every 0.1 s: sampled sight lines, rocks block
         ▼
- PLANNER SWITCH ("hybrid") per plan: count known rocks near    file 2
- the line to the goal (and near the gap route found);
- more than 8 per 100 square units anywhere?
-        │ yes                                │ no
-        ▼                                    ▼
- WEIGHTED A* on a 0.5 grid               GAP GRAPH over the gaps
- + fleet routes per goal                 between rocks + highways
- + straight-line stops                   per goal + traffic bookings
- + shut-in goal check        file 3      + pockets for caves      file 4
-        └──────────────┬─────────────────────┘
-                       ▼
- ORDERS AND REPLANNING: queue + 8 ms budget, route sharing       file 5
- on a fresh group order, staggered route checks, stuck rule
-                       ▼
- STEERING: portal slots (gap routes) or waypoints (A*),          file 6
- approach and corner speeds, slow near rocks,
- ROLLOUT AVOIDANCE (10 Hz, staggered)
-                       ▼
- CHASSIS: omni / car force models (same model as the rollouts)   file 7
-                       ▼
+ PLANNER: WEIGHTED A* on a 0.5 grid                            file 3
+   straight line first, fleet routes per goal, shut-in check
+   (optional: GAP GRAPH in open space and caves, file 4,
+    chosen per plan by the rock-density SWITCH, file 2)
+        ▼
+ ORDERS AND REPLANNING                                         file 5
+   queue + 8 ms budget, route sharing on a fresh group order,
+   staggered route checks, arrival rules, search for goals in
+   unseen tunnels
+   NEVER STUCK: jams (5.7), getting-nowhere clocks (5.10)
+        ▼
+ STEERING                                                      file 6
+   waypoints (A*) or portal slots (gap routes), approach and
+   corner speeds, slow near rocks,
+   ROLLOUT AVOIDANCE (10 Hz, staggered)
+        ▼
+ CHASSIS: omni / car force models (same model as the rollouts) file 7
+        ▼
  physics
 ```
+
+**Priorities, in Stan's order:** a ship must never stay stuck; then low planning cost; path length comes last. A detour or some extra planning is always fine if it frees a ship.
 
 ## Files
 
 1. [01-world-and-memory.md](01-world-and-memory.md): units, rocks, the shared belief, what counts as a map change, vision, and how tunnels are discovered through fog.
-2. [02-planner-switch.md](02-planner-switch.md): when A* and when the gap graph; the final comparison numbers.
+2. [02-planner-switch.md](02-planner-switch.md): when A* and when the gap graph; how the planners compare. Optional, except 2.4 (why A* alone is enough).
 3. [03-weighted-astar.md](03-weighted-astar.md): plan grid, search with early stops, fleet routes and their repair, shut-in check.
-4. [04-gap-graph.md](04-gap-graph.md): gaps, lazy measuring, the search, highways, traffic, local updates, concave rocks.
-5. [05-orders-and-replanning.md](05-orders-and-replanning.md): planning queue and budget, group-order route sharing, route checks, stuck and arrival rules, jams (stuck passes marked blocked for 5 s so ships plan round them), searching for goals in unseen tunnels.
+4. [04-gap-graph.md](04-gap-graph.md): gaps, lazy measuring, the search, highways, traffic, local updates, concave rocks. Optional.
+5. [05-orders-and-replanning.md](05-orders-and-replanning.md): planning queue and budget, group-order route sharing, route checks, arrival rules, jams (5.7), searching for goals in unseen tunnels (5.8), gap routes without progress (5.9), ships that get nowhere (5.10).
 6. [06-steering-and-avoidance.md](06-steering-and-avoidance.md): portal steering and the funnel, wished velocity, slowing near rocks, rollout avoidance.
 7. [07-chassis.md](07-chassis.md): omni and car models, parameters.
 8. [08-godot-architecture.md](08-godot-architecture.md): what goes in C# and what in C++, nodes, threading, Godot geometry calls, build order.
@@ -61,4 +63,4 @@ This folder is the hand-over to the game project. It describes, completely and i
 
 ## What was decided, in one paragraph
 
-Both planners stay. Weighted A* is cheaper inside dense, drifting rock fields and has steadier worst frames; the gap graph is cheaper in sparse space and caves, routes 6-20% shorter round concave rocks, and spreads crowds over gaps by width. A per-plan switch by local rock density takes the better side of each. Both share routes between ships heading to the same goal (fleet routes, highways), plan only near the ship and go straight through open or unseen space, and replan only when a new rock cuts the route. A 50-ship order shares one search among ships standing together. Rollout avoidance with slowing near rocks keeps ships off rocks for both chassis. Slightly longer paths are acceptable; planning cost matters more (Stan, 2026-12-20).
+Weighted A* plans every route by default. It shares routes between ships heading to the same goal, plans only until it meets a shared route or sees the goal, goes straight through open or unseen space, and replans only when a new rock cuts the route. A 50-ship order shares one search among ships standing together. Rollout avoidance with slowing near rocks keeps ships off rocks for both chassis. A pass where ships are stuck is marked blocked for a few seconds (longer each time it jams again), and a ship that gets nowhere creeps, then marks a jam. With these rules no ship stayed stuck in the final tests (file 9). Slightly longer paths are acceptable; planning cost matters more, and never being stuck matters most (Stan, 2026-12-20 and 2026-12-21).

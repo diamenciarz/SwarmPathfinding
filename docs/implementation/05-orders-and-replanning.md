@@ -17,6 +17,10 @@ retry_at     ship -> time after which a failed ship may plan again
 park_d       ship -> its distance to the goal when it parked (arrived)
 exploring    ship -> (body, frontier cell) it flies to while its goal is unseen (5.8)
 on_grid      ship -> until when it plans with weighted A* instead of the gap graph (5.9)
+anchor, mill ship -> (spot, since when) it has got nowhere from there (5.10)
+still_s      ship -> how long it has stood still while wanting to move (5.7)
+jams         jam id -> when it expires; jam_spots: (spot, when) of recent jams (5.7)
+no_jam       (spot, until): lifted jams that may not be marked again yet (5.7)
 next_check   ship -> next time its route is checked (staggered)
 ```
 
@@ -68,7 +72,7 @@ With the planner switch (file 2), each route is checked by the rule of the plann
 
 - **New order** (`order_goal(group, goal)`): set the goal, clear waypoints, route and route_base, add to `ordered` and `dirty`; drop the group's traffic bookings (file 4).
 - **Plan failed**: no waypoints; `retry_at = now + RETRY_S (0.5)`.
-- **Stuck**: a ship whose route wants it to move (wished speed > 1) but which moves at under 0.3 units/s for `STUCK_S = 1.0` s replans from where it is (and a car backs up for `reverse_s`, file 7). Measured on the route's wish *before* avoidance, because avoidance holding a ship still in front of a rock is exactly the case to catch.
+- **Stuck**: a ship whose route wants it to move (wished speed > 1) but which moves at under 0.3 units/s for `STUCK_S = 1.0` s replans from where it is. A car also backs up for `reverse_s` (file 7), but only once it has got nowhere for `BACK_UP_S = 2.5` s (`anchor` clock, 5.10): backing up after every short stop threw cars out of the bend they were working through. Measured on the route's wish *before* avoidance, because avoidance holding a ship still in front of a rock is exactly the case to catch.
 - **Truncated route used up**: a gap route that stopped at a horizon replans when its last portal is passed (the horizon is infinite by default, so this does not happen in the recommended settings).
 - **Jam**: the ship was part of a jam (5.7), or a jam appeared or expired on its route.
 - **No route and inertial chassis**: while waiting for a retry, drift towards the goal at half speed.
@@ -76,7 +80,7 @@ With the planner switch (file 2), each route is checked by the rule of the plann
 ## 5.6 Arrival and parking
 
 - A ship arrives when within `ARRIVE_EPS` of its goal, or when its body covers the goal point, or (crowds) when it touches a ship already parked at the same goal and has at most `QUEUE_REACH = 4.0` of route left (the usual RTS "bump an arrived unit" rule; in a tunnel the queue bends round corners).
-- **Stalled queue tail**: a queue can fill a dead-end tunnel for longer than `QUEUE_REACH`, and its tail can never get nearer. A ship that touches a parked ship of the same goal and has got nowhere for `CREEP_S` (5.10) also arrives, if its route left is at most `QUEUE_REACH + 2 * radius * (ships parked at that goal)`.
+- **Stalled queue tail**: a queue can fill a dead-end tunnel for longer than `QUEUE_REACH`, and its tail can never get nearer. A ship that touches a parked ship of the same goal and has got nowhere for `CREEP_S` (5.10) also arrives (unless it is searching for an unseen goal, 5.8), if its route left is at most `QUEUE_REACH + 2 * radius * (ships parked at that goal)`.
 - A parked ship stays parked when the map changes, unless pushed more than `PARK_SLACK` farther away.
 
 ## 5.7 Jams (stuck passes are marked blocked for a few seconds)
@@ -85,11 +89,13 @@ Stan's rule for the game: a ship must never stay stuck; detours and extra planni
 
 `held` = ships not arrived whose still time (the stuck timer of 5.5: wished speed > 1, moving under 0.3 units/s) is at least `JAM_STILL_S = 1.0`. Every `JAM_CHECK_S = 0.25` s:
 
-1. **Expire**: forget every jam older than `JAM_S = 5.0` s (generation + 1, so routes are checked again and ships may take the pass once more).
+1. **Expire**: forget every jam whose time is up (generation + 1, so routes are checked again and ships may take the pass once more).
 2. **Lone ship**: a held ship with still time >= `JAM_ALONE_S = 3.0` and a wish direction `u` (route velocity before avoidance) marks a jam at `pos + u * JAM_AHEAD (0.8)`, unless a jam or a recently lifted spot is within 1.0 of that point, or another ship is in front of it within `2 * radius + 0.3` of that point (then it is a queue or a head-on meeting, not a rock).
 3. **Head-on pair**: two held ships `a`, `b` within `2 * radius + JAM_TOUCH (2.0)` (avoidance stops them short of touching), wish directions `ua`, `ub` with `ua . ub <= -0.3`, and each has the other in front (`(b - a) . ua > 0`, `(b - a) . ub < 0`): mark a jam at their midpoint, unless a jam or lifted spot is within 2.0.
 
 Marking a jam: a regular octagon of radius `JAM_R = 0.6` stored as an `ObstacleRecord` with id `"jam:<n>"`, velocity 0 (generation + 1). The ships involved get their still time reset and are queued to plan. Everyone else's route through the spot is caught by the normal route check (5.4).
+
+**How long it lasts:** `JAM_S = 5.0` s the first time. A pass that keeps jamming stays closed longer: with `n` = the number of jams marked within 1 unit of this spot in the last `JAM_MEMORY_S = 60` s, it lasts `JAM_S * min(JAM_AGAIN^n, JAM_MAX)` with `JAM_AGAIN = 4`, `JAM_MAX = 8`: 5, 20, 40, 40, ... s. Otherwise two groups meet again in the same pass every few seconds. (Needs `unstick`, 5.10.)
 
 A jam is a rock **for planning only**:
 - Vision never sees it and never forgets it (it has no real rock behind it): skip ids with the jam prefix in sight checks and ghost forgetting.
@@ -133,7 +139,7 @@ So, for ships on a gap route: remember the shortest way left so far. If it has n
 
 ## 5.10 Ships that get nowhere
 
-A stuck ship is rarely perfectly still. It wobbles against a corner, or circles in front of a pass it cannot enter. Each nudge resets the still time, so the rules of 5.7 never fire for it. So also measure *getting nowhere*, which wobbling cannot reset. Every ship that wants to move keeps two anchors, each a spot and the time it was set. An anchor is moved to the ship (and its clock restarted) only when the ship is farther from it than its radius. Both are dropped when the ship stops wanting to move or marks a jam.
+A stuck ship is rarely perfectly still. It wobbles against a corner, or circles in front of a pass it cannot enter. Each nudge resets the still time, so the rules of 5.7 never fire for it. So also measure *getting nowhere*, which wobbling cannot reset. Every ship that wants to move keeps two anchors, each a spot and the time it was set. An anchor is moved to the ship (and its clock restarted) only when the ship is farther from it than its radius. Both are dropped when the ship stops wanting to move or is part of a new jam.
 
 | Clock | Radius | After | Do |
 |---|---|---|---|
@@ -143,7 +149,9 @@ A stuck ship is rarely perfectly still. It wobbles against a corner, or circles 
 
 Why creeping works: the rollout predicts 1.5 s of straight flight and refuses any path that hits a rock. At 2 to 6 units/s every straight path out of a tight bend hits something, so "stop" wins forever, although the gap is wide enough. At 1.2 units/s the predicted path is short enough to fit the bend.
 
-These clocks need rock-aware avoidance (6.6). Setting: `unstick` (on). Measured: docs/08, "Why the last ships got stuck".
+These clocks need rock-aware avoidance (6.6). Setting: `unstick` (on). The rules are the same for both chassis. Measured: docs/08, "Why the last ships got stuck" (omni) and "Car ships".
+
+Tried for cars and dropped: planning with 0.1 more room, so cars prefer wide passes. It looked good on ten maps and made things worse on the next sixteen (120 ships late instead of 73): everyone then queued for the same few wide passes.
 
 ## 5.11 Engine notes
 

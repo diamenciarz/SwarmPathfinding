@@ -1,6 +1,6 @@
 # 3. Weighted A* on a plan grid, with fleet routes
 
-The grid planner. It is used for routes that cross dense rock clusters (belts) and wherever the switch in file 2 picks it. In the tests it was the cheaper planner in dense and drifting fields, with steadier worst frames.
+The recommended planner, used for every route unless the optional switch in file 2 is built. In the tests it was the cheapest single planner overall, with the steadiest worst frames. Gap routes that make no progress (file 5, 5.9) and tunnel searches also rely on it or its grid.
 
 Python reference: `core/plan_grid.py`, `planners/best_first.py` (`GridBestFirst.plan`, `best_first_search`, `FleetRoutes`, `_pocket`).
 

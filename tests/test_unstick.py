@@ -116,3 +116,41 @@ def test_a_ship_can_fly_right_along_the_map_edge():
         assert space.point_query(p, 0.35, pymunk.ShapeFilter()) == []
     for p in ((10.0, 0.3), (10.0, 9.7), (0.3, 5.0), (19.7, 5.0)):
         assert space.point_query(p, 0.35, pymunk.ShapeFilter())
+
+
+def test_a_pass_that_jams_again_stays_closed_longer():
+    sim = _sim()
+    a, b, *rest = sim.scenario.agents
+    lives = []
+    for _ in range(3):
+        a.pos, b.pos = Vec2(20.0, 20.0), Vec2(21.6, 20.0)
+        for o in rest:
+            o.pos = Vec2(40.0, 40.0)
+        sim.wish[a.id], sim.wish[b.id] = (1.0, 0.0), (-1.0, 0.0)
+        sim.anchor, sim.mill = {}, {}
+        for s in (a, b):
+            sim.still_s[s.id] = simmod.JAM_STILL_S + 0.1
+        sim.next_jam_check = 0.0
+        sim._find_jams()
+        (until,) = sim.jams.values()
+        lives.append(round(until - sim.now, 6))
+        sim.now = until + 0.01
+        for s in (a, b):
+            sim.still_s[s.id] = 0.0
+        sim.next_jam_check = 0.0
+        sim._find_jams()
+        assert _jams(sim) == []
+    assert lives == [5.0, 20.0, 40.0]
+
+
+def test_a_car_held_still_mid_turn_leaves_reverse_gear():
+    from swarmpathfinding.physics.chassis import CarChassis
+
+    car = CarChassis()
+    state = {"gear": -1, "rev_t": 0.0}
+    for _ in range(int(30 * car.params.rev_max_s) - 2):
+        car._plan(0.0, 0.0, 0.0, (0.0, 0.0), 1 / 30, state)
+    assert state["gear"] == -1
+    for _ in range(4):
+        car._plan(0.0, 0.0, 0.0, (0.0, 0.0), 1 / 30, state)
+    assert state["gear"] == 1
